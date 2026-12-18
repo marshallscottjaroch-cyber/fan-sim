@@ -240,9 +240,32 @@ const PAL = {
   wrench:  { o: "#15131f", h: "#c3c9dc", d: "#7c84a0" }
 };
 const spriteCache = {};
+const GW = 25, GH = 28;   // custom doodle grid (attachment peg at bottom center)
+// custom doodle blade: { cells: [..GH rows of GW chars], pal: {char: color}, props: {mass, r, air, drag} }
+let custom = null;
+try { const c = JSON.parse(localStorage.getItem("fan_lab_custom_blade") || "null"); if (c && c.cells && c.pal && c.props) custom = c; } catch (_) {}
+function bladeProps(id) {
+  if (id === "custom") return custom ? custom.props : BLADES[0];
+  return BLADES.find(b => b.id === id) || BLADES[0];
+}
 function sprite(id, scale) {
   const key = id + "@" + scale;
   if (spriteCache[key]) return spriteCache[key];
+  if (id === "custom") {
+    if (!custom) return sprite("classic", scale);
+    const rows = custom.cells, pal = custom.pal;
+    const c = document.createElement("canvas");
+    c.width = GW * scale; c.height = GH * scale;
+    const g = c.getContext("2d");
+    for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+      const ch = rows[y][x];
+      if (ch === ".") continue;
+      g.fillStyle = ch === "o" ? "#15131f" : (pal[ch] || "#ff00ff");
+      g.fillRect(x * scale, y * scale, scale, scale);
+    }
+    spriteCache[key] = c;
+    return c;
+  }
   const rows = P[id], pal = PAL[id];
   const w = Math.max(...rows.map(r => r.length)), h = rows.length;
   const c = document.createElement("canvas");
@@ -260,8 +283,10 @@ function sprite(id, scale) {
 
 // ---------------------------------------------------------------- state
 const NS = 6;                         // hub slots
-const slots = [null, null, null, null, null, null];
-let selected = 0;                     // 0..5 blade index, 6 = remove
+const SOCK_R = 10;                    // attachment socket radius from hub center
+let snapFx = null;                    // pop animation after a blade snaps in
+const slots = [null, null, null, null, null, null];   // blade ids: "classic"..., "custom", or null
+let selected = "classic";             // tray selection: blade id or "erase"
 const st = {
   hub: -Math.PI / 2, omega: 0,
   knob: 0, knobAngle: 0,
@@ -281,13 +306,13 @@ const KU = 0.03;    // centrifugal imbalance -> rocking acceleration gain
 const KR = 40;      // gravity restoring strength while the base holds
 
 // default: balanced 3 classic blades
-slots[0] = 0; slots[2] = 0; slots[4] = 0;
+slots[0] = "classic"; slots[2] = "classic"; slots[4] = "classic";
 
 function recompute() {
   let I = I_HUB, cx = 0, cy = 0, m = 0, air = 0, dr = 0;
   for (let i = 0; i < NS; i++) {
     if (slots[i] === null) continue;
-    const b = BLADES[slots[i]];
+    const b = bladeProps(slots[i]);
     const a = i * TAU / NS;                  // slot angle in hub frame, 0 = up, clockwise
     I += b.mass * b.r * b.r;
     cx += b.mass * b.r * Math.sin(a);
@@ -306,6 +331,7 @@ function layout() {
   L.ctlTop = H - ctlH;
   L.benchTop = L.ctlTop - 20;
   L.floor = L.benchTop;                       // top surface of workbench
+  L.basin = { x: 3, y: L.benchTop - 9, w: 44, h: 10 };
   L.shelfY = Math.max(14, Math.round(L.benchTop * 0.10));
   L.baseY = L.floor;                          // bottom of fan base
   L.pivotX = Math.round(W * 0.5);
@@ -323,9 +349,10 @@ function layout() {
   // controls
   const top = L.ctlTop;
   L.tray = [];
-  const n = 7, gap = 2, bw = Math.floor((W - gap * (n + 1)) / n);
+  const ids = BLADES.map(b => b.id).concat(custom ? ["custom"] : []).concat(["doodle", "erase"]);
+  const n = ids.length, gap = 2, bw = Math.floor((W - gap * (n + 1)) / n);
   const trayH = Math.round(ctlH * 0.46);
-  for (let i = 0; i < n; i++) L.tray.push({ x: gap + i * (bw + gap), y: top + 3, w: bw, h: trayH, i });
+  for (let i = 0; i < n; i++) L.tray.push({ x: gap + i * (bw + gap), y: top + 3, w: bw, h: trayH, id: ids[i] });
   const row2Y = top + 3 + trayH + 3;
   const row2H = ctlH - (row2Y - top) - 3;
   L.knob = { cx: W - 4 - Math.round(row2H / 2) - 1, cy: row2Y + Math.round(row2H / 2), r: Math.round(row2H / 2) };
@@ -340,6 +367,16 @@ function resize() {
   S = Math.max(1, Math.floor(vw / W));
   if (vw / W < 1.5) { W = Math.round(vw); S = 1; }
   H = Math.max(200, Math.round(vh / (vw / W)));
+  if (vw / vh > 0.75) {
+    // landscape / desktop window: keep a portrait play area, centered, without stretching
+    H = Math.round(W * 1.9);
+    const sc = Math.min(vw / W, vh / H);
+    cv.style.width = Math.floor(W * sc) + "px"; cv.style.height = Math.floor(H * sc) + "px";
+    cv.style.left = Math.floor((vw - W * sc) / 2) + "px"; cv.style.top = Math.floor((vh - H * sc) / 2) + "px";
+    cv.style.right = "auto"; cv.style.bottom = "auto";
+  } else {
+    cv.style.width = "100%"; cv.style.height = "100%"; cv.style.left = "0"; cv.style.top = "0";
+  }
   cv.width = W; cv.height = H;
   ctx.imageSmoothingEnabled = false;
   layout();
@@ -482,6 +519,7 @@ function step(dt) {
   st.pinAngle += st.pinOmega * dt;
 
   snd.update(dt);
+  updateProps(dt);
 }
 
 // ---------------------------------------------------------------- drawing helpers
@@ -628,20 +666,50 @@ function drawFan() {
   for (let i = 0; i < NS; i++) {
     if (slots[i] === null) continue;
     const a = st.hub + i * TAU / NS;
-    const img = sprite(BLADES[slots[i]].id, 1);
+    const img = sprite(slots[i], 1);
+    const ax = slots[i] === "custom" ? Math.floor(GW / 2) : 7;
     ctx.save();
     ctx.rotate(a);
     if (fast) ctx.globalAlpha = 0.75;
-    ctx.drawImage(img, -7, -img.height - 3);
-    if (fast) { ctx.globalAlpha = 0.25; ctx.rotate(-Math.sign(st.omega) * 0.35); ctx.drawImage(img, -7, -img.height - 3); }
+    ctx.drawImage(img, -ax, -img.height - 3);
+    if (fast) { ctx.globalAlpha = 0.25; ctx.rotate(-Math.sign(st.omega) * 0.35); ctx.drawImage(img, -ax, -img.height - 3); }
     ctx.globalAlpha = 1;
     ctx.restore();
   }
-  // slot pegs ring
+  // chunky attachment sockets around the rotor (drawn over blade roots so every slot is visible)
+  const dragActive = pointer && (pointer.kind === "tray" && pointer.dragging || pointer.kind === "eraseDrag");
   for (let i = 0; i < NS; i++) {
     const a = st.hub + i * TAU / NS - Math.PI / 2;
-    const sx = Math.cos(a) * L.slotR, sy = Math.sin(a) * L.slotR;
-    if (slots[i] === null) { px(sx - 1, sy - 1, 3, 3, COL.hubRing); px(sx, sy, 1, 1, "#8a86a8"); }
+    const sx = Math.round(Math.cos(a) * SOCK_R), sy = Math.round(Math.sin(a) * SOCK_R);
+    // little arm from hub to socket
+    px(Math.cos(a) * 5 - 1, Math.sin(a) * 5 - 1, 2, 2, COL.hubDk);
+    const occ = slots[i] !== null;
+    px(sx - 3, sy - 3, 6, 6, COL.outline);
+    px(sx - 2, sy - 2, 4, 4, occ ? "#c8cce0" : "#6a7090");
+    px(sx - 2, sy - 2, 4, 1, occ ? "#f4f4f4" : "#9aa0c4");
+    px(sx - 1, sy - 1, 2, 2, occ ? "#59607f" : "#1f2138");
+    if (dragActive && pointer.snap === i) {
+      const pulse = (Math.sin(st.time * 10) + 1) / 2;
+      const c = pointer.kind === "eraseDrag" ? "#ff6060" : "#7dff7d";
+      // bright snap target ring
+      px(sx - 5, sy - 5, 10, 1, c); px(sx - 5, sy + 4, 10, 1, c);
+      px(sx - 5, sy - 5, 1, 10, c); px(sx + 4, sy - 5, 1, 10, c);
+      if (pulse > 0.5) { px(sx - 6, sy - 1, 1, 2, "#ffffff"); px(sx + 5, sy - 1, 1, 2, "#ffffff"); px(sx - 1, sy - 6, 2, 1, "#ffffff"); px(sx - 1, sy + 5, 2, 1, "#ffffff"); }
+    } else if (dragActive) {
+      px(sx - 4, sy - 4, 8, 1, "#f2c14e"); px(sx - 4, sy + 3, 8, 1, "#f2c14e");
+      px(sx - 4, sy - 4, 1, 8, "#f2c14e"); px(sx + 3, sy - 4, 1, 8, "#f2c14e");
+    } else if (!occ && Math.abs(st.omega) < 0.6 && !st.tipped) {
+      const pulse = (Math.sin(st.time * 4 + i) + 1) / 2;
+      if (pulse > 0.55) px(sx, sy, 1, 1, "#ffffff");
+    }
+    if (snapFx && snapFx.slot === i && st.time - snapFx.t < 0.35) {
+      const k = (st.time - snapFx.t) / 0.35;
+      const rr = 5 + Math.round(k * 6);
+      ctx.globalAlpha = 1 - k;
+      px(sx - rr, sy - 1, 2, 2, "#ffffff"); px(sx + rr - 1, sy - 1, 2, 2, "#ffffff");
+      px(sx - 1, sy - rr, 2, 2, "#ffffff"); px(sx - 1, sy + rr - 1, 2, 2, "#ffffff");
+      ctx.globalAlpha = 1;
+    }
   }
   // hub
   for (let y = -5; y <= 5; y++) for (let x = -5; x <= 5; x++) {
@@ -666,16 +734,6 @@ function drawFan() {
   }
   ctx.restore();
 
-  // slot tap hints when stopped: small pulsing rings on empty slots
-  if (Math.abs(st.omega) < 0.6 && !st.tipped && Math.abs(st.tilt) < 0.05) {
-    const hp = hubPos();
-    const pulse = (Math.sin(st.time * 4) + 1) / 2;
-    for (let i = 0; i < NS; i++) {
-      const a = st.hub + i * TAU / NS - Math.PI / 2;
-      const sx = hp.x + Math.cos(a) * (L.slotR + 4), sy = hp.y + Math.sin(a) * (L.slotR + 4);
-      if (slots[i] === null) { ctx.globalAlpha = 0.25 + 0.35 * pulse; px(sx, sy, 1, 1, "#ffffff"); ctx.globalAlpha = 1; }
-    }
-  }
 }
 
 // ---------------------------------------------------------------- UI
@@ -700,24 +758,58 @@ function button(b, sel) {
   }
 }
 
+function drawThumb(id, cx, cy, maxW, maxH) {
+  const img = sprite(id, 1);
+  let sc = 1;
+  if (img.height > maxH || img.width > maxW) sc = 0.5;
+  if (sc === 1) { ctx.drawImage(img, Math.round(cx - img.width / 2), Math.round(cy - img.height / 2)); return; }
+  // half-size thumbnail by sampling 2x2 blocks (keeps pixels crisp)
+  const w = Math.ceil(img.width / 2), h = Math.ceil(img.height / 2);
+  const key = "thumb:" + id;
+  let t = spriteCache[key];
+  if (!t) {
+    t = document.createElement("canvas"); t.width = w; t.height = h;
+    const g = t.getContext("2d");
+    const src = img.getContext("2d").getImageData(0, 0, img.width, img.height).data;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let best = null;
+      for (const [ox, oy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+        const sx = x * 2 + ox, sy = y * 2 + oy;
+        if (sx >= img.width || sy >= img.height) continue;
+        const k = (sy * img.width + sx) * 4;
+        if (src[k + 3] > 0) { best = [src[k], src[k + 1], src[k + 2]]; if (ox === 0 && oy === 0) break; }
+      }
+      if (best) { g.fillStyle = "rgb(" + best[0] + "," + best[1] + "," + best[2] + ")"; g.fillRect(x, y, 1, 1); }
+    }
+    spriteCache[key] = t;
+  }
+  ctx.drawImage(t, Math.round(cx - w / 2), Math.round(cy - h / 2));
+}
+
 function drawControls() {
   px(0, L.ctlTop, W, H - L.ctlTop, COL.panel);
   px(0, L.ctlTop, W, 1, COL.panelHi);
   for (const b of L.tray) {
-    button(b, selected === b.i);
+    const sel = (b.id === selected);
+    button(b, sel);
     const cx = b.x + b.w / 2, cy = b.y + b.h / 2 - 1;
-    if (b.i < 6) {
-      const img = sprite(BLADES[b.i].id, 1);
-      const sc = b.h >= 30 && b.w >= 19 ? 1 : 1;
-      ctx.drawImage(img, Math.round(cx - img.width / 2), Math.round(cy - img.height / 2));
-    } else {
-      // eraser icon
-      ctx.save(); ctx.translate(Math.round(cx), Math.round(cy)); ctx.rotate(-0.6);
-      px(-6, -3, 12, 7, "#15131f"); px(-5, -2, 10, 5, "#f0a0b8"); px(-5, -2, 4, 5, "#f4f4f4"); px(-5, 2, 10, 1, "#b86880");
+    if (b.id === "erase") {
+      // trash / remove icon
+      const ix = Math.round(cx), iy = Math.round(cy);
+      px(ix - 5, iy - 5, 10, 2, "#d8dcf0"); px(ix - 2, iy - 7, 4, 2, "#d8dcf0");
+      px(ix - 4, iy - 3, 8, 10, "#15131f"); px(ix - 3, iy - 2, 6, 8, "#8a90b0");
+      px(ix - 2, iy - 1, 1, 6, "#c8cce0"); px(ix, iy - 1, 1, 6, "#c8cce0"); px(ix + 2, iy - 1, 1, 6, "#c8cce0");
+    } else if (b.id === "doodle") {
+      // pencil icon
+      ctx.save(); ctx.translate(Math.round(cx), Math.round(cy)); ctx.rotate(Math.PI / 4);
+      px(-2, -9, 4, 13, "#15131f");
+      px(-1, -8, 2, 11, "#f2c14e"); px(-1, -8, 1, 11, "#ffe08a");
+      px(-1, 3, 2, 2, "#f0d0a0"); px(-1, 5, 2, 1, "#3a3148");
+      px(-1, -9, 2, 2, "#f0a0b8");
       ctx.restore();
-      // small x
-      px(b.x + b.w - 6, b.y + 2, 1, 1, "#ff6060"); px(b.x + b.w - 4, b.y + 2, 1, 1, "#ff6060"); px(b.x + b.w - 5, b.y + 3, 1, 1, "#ff6060");
-      px(b.x + b.w - 6, b.y + 4, 1, 1, "#ff6060"); px(b.x + b.w - 4, b.y + 4, 1, 1, "#ff6060");
+      if (custom) { px(b.x + b.w - 5, b.y + 2, 3, 3, "#8fdc7a"); }
+    } else {
+      drawThumb(b.id, cx, cy, b.w - 2, b.h - 4);
     }
   }
   const count = slots.filter(s => s !== null).length;
@@ -781,15 +873,41 @@ function drawStandButton() {
   px(b.x + 2, b.y + 2, 5, 1, "#fff4a0"); px(b.x + 2, b.y + 2, 1, 4, "#fff4a0"); px(b.x + 1, b.y + 5, 3, 1, "#fff4a0");
 }
 
+function drawDragPreview() {
+  if (!pointer || !pointer.dragging) return;
+  if (pointer.kind === "tray") {
+    const t = dragTarget(pointer);
+    const img = sprite(pointer.blade, 1);
+    const ax = pointer.blade === "custom" ? Math.floor(GW / 2) : 7;
+    // blade stands up from its mounting end, which sits at the drag target
+    ctx.globalAlpha = 0.92;
+    ctx.drawImage(img, Math.round(t.x - ax), Math.round(t.y - img.height + 1));
+    ctx.globalAlpha = 1;
+    // mounting end marker
+    const c = pointer.snap >= 0 ? "#7dff7d" : "#f2c14e";
+    px(t.x - 2, t.y - 1, 4, 1, c); px(t.x - 1, t.y - 2, 2, 3, c);
+  } else if (pointer.kind === "eraseDrag") {
+    const ix = Math.round(pointer.x), iy = Math.round(pointer.y - (pointer.touch ? 14 : 0));
+    px(ix - 5, iy - 5, 10, 2, "#d8dcf0"); px(ix - 2, iy - 7, 4, 2, "#d8dcf0");
+    px(ix - 4, iy - 3, 8, 10, "#15131f"); px(ix - 3, iy - 2, 6, 8, "#8a90b0");
+  }
+}
+
 function render() {
   drawBackground();
+  drawChime();
+  drawNote();
+  drawBubbles();
   drawParticles("wind");
   drawWindIndicator();
   drawFan();
+  drawBasin();
   drawParticles("dust");
   drawSpeaker();
   drawStandButton();
   drawControls();
+  drawDragPreview();
+  if (doodle.open) drawDoodle();
 }
 
 // ---------------------------------------------------------------- sound
@@ -851,6 +969,13 @@ const snd = {
     const ng = c.createGain(); ng.gain.setValueAtTime(0.3, t); ng.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
     s.connect(f); f.connect(ng); ng.connect(c.destination); s.start(t); s.stop(t + 0.16);
   },
+  snap() {
+    if (!this.on || !this.ctx) return;
+    const c = this.ctx, t = c.currentTime;
+    const o = c.createOscillator(); o.type = "square"; o.frequency.setValueAtTime(520, t); o.frequency.exponentialRampToValueAtTime(1300, t + 0.08);
+    const gn = c.createGain(); gn.gain.setValueAtTime(0.07, t); gn.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+    o.connect(gn); gn.connect(c.destination); o.start(t); o.stop(t + 0.13);
+  },
   click() {
     if (!this.on || !this.ctx) return;
     const c = this.ctx, t = c.currentTime;
@@ -871,41 +996,67 @@ function standUp() {
 }
 function pop(x, y) { spawn({ k: "dust", x, y, vx: rnd(-8, 8), vy: rnd(-14, -6), life: 0.35, max: 0.35, c: "#ffffff" }); }
 
-function tapSlot(x, y) {
+// world position of attachment socket i (accounts for fan tilt, lift and shake)
+// where the dragged blade's mounting end is: lifted above the finger on touch so the finger doesn't hide it
+function dragTarget(ptr) {
+  return { x: ptr.x, y: ptr.y - (ptr.touch ? 16 : 0) };
+}
+
+function socketPos(i) {
   const hp = hubPos();
-  // pointer in fan local frame (undo tilt)
-  const dx = x - hp.x, dy = y - hp.y;
-  const a = -st.tilt;
-  const lx = dx * Math.cos(a) - dy * Math.sin(a), ly = dx * Math.sin(a) + dy * Math.cos(a);
-  const r = Math.hypot(lx, ly);
-  if (r > 30) return false;
-  // slot angle: hub + i*60, measured from up, clockwise => screen angle = hub + i*60 - PI/2
-  let best = -1, bd = 1e9;
+  const a = st.hub + i * TAU / NS - Math.PI / 2;
+  const lx = Math.cos(a) * SOCK_R, ly = Math.sin(a) * SOCK_R;
+  const jx = st.shake > 0 ? Math.round(Math.sin(st.time * 70) * st.shake) : 0;
+  return { x: hp.x + jx + lx * Math.cos(st.tilt) - ly * Math.sin(st.tilt), y: hp.y + lx * Math.sin(st.tilt) + ly * Math.cos(st.tilt) };
+}
+// nearest socket to a point, or -1 if farther than maxD
+function nearestSocket(x, y, maxD) {
+  let best = -1, bd = maxD;
   for (let i = 0; i < NS; i++) {
-    const sa = st.hub + i * TAU / NS - Math.PI / 2;
-    for (const rr of [L.slotR, 14, 19]) {
-      const sx = Math.cos(sa) * rr, sy = Math.sin(sa) * rr;
-      const d = Math.hypot(lx - sx, ly - sy);
-      if (d < bd) { bd = d; best = i; }
+    const sp = socketPos(i);
+    const d = Math.hypot(sp.x - x, sp.y - y);
+    if (d < bd) { bd = d; best = i; }
+  }
+  // also allow dropping anywhere on the blade that belongs to a slot: fall back to angular sector if close to rotor
+  if (best < 0) {
+    const hp = hubPos();
+    const dx = x - hp.x, dy = y - hp.y;
+    const r = Math.hypot(dx, dy);
+    if (r <= 30 && r > 4) {
+      const a = -st.tilt;
+      const lx = dx * Math.cos(a) - dy * Math.sin(a), ly = dx * Math.sin(a) + dy * Math.cos(a);
+      let ba = 1e9;
+      for (let i = 0; i < NS; i++) {
+        const sa = st.hub + i * TAU / NS - Math.PI / 2;
+        let d = Math.atan2(ly, lx) - sa;
+        while (d > Math.PI) d -= TAU;
+        while (d < -Math.PI) d += TAU;
+        if (Math.abs(d) < ba) { ba = Math.abs(d); best = i; }
+      }
+      if (ba > Math.PI / NS) best = -1;
     }
   }
-  if (best < 0 || bd > 9) {
-    if (r < 6) return false;
-    return false;
-  }
-  const cur = slots[best];
-  if (selected === 6) slots[best] = null;
-  else if (cur === selected) slots[best] = null;
-  else slots[best] = selected;
-  const sa = st.hub + best * TAU / NS - Math.PI / 2;
-  pop(hp.x + Math.cos(sa) * 12, hp.y + Math.sin(sa) * 12);
+  return best;
+}
+function snapBlade(slot, id) {
+  slots[slot] = id;
+  snapFx = { slot, t: st.time };
+  const sp = socketPos(slot);
+  for (let k = 0; k < 8; k++) spawn({ k: "dust", x: sp.x, y: sp.y, vx: rnd(-22, 22), vy: rnd(-22, 14), life: rnd(0.25, 0.45), max: 0.45, c: k % 2 ? "#ffffff" : "#ffe08a" });
+  snd.snap();
+  recompute();
+}
+function removeBlade(slot) {
+  if (slots[slot] === null) return;
+  slots[slot] = null;
+  const sp = socketPos(slot);
+  pop(sp.x, sp.y);
   snd.click();
   recompute();
-  return true;
 }
 
 function applyPreset(n) {
-  const type = selected === 6 ? 0 : selected;
+  const type = (selected === "erase" || selected === "doodle") ? "classic" : selected;
   for (let i = 0; i < NS; i++) slots[i] = null;
   const map = { 1: [0], 2: [0, 3], 3: [0, 2, 4], 4: [0, 1, 3, 4], 6: [0, 1, 2, 3, 4, 5] };
   for (const i of map[n]) slots[i] = type;
@@ -919,6 +1070,462 @@ function setKnob(v) {
   st.knobAngle = knobDetentAngle(st.knob);
 }
 st.knobAngle = knobDetentAngle(0);
+
+
+
+// ---------------------------------------------------------------- wind-reactive props
+const props = {
+  boatX: 0, boatV: 0, boatBob: 0, sail: 0,
+  chime: [0, 0, 0], chimeV: [0, 0, 0],
+  note: { x: 0, y: 0, vx: 0, vy: 0, rot: 0, vr: 0, init: false },
+  bubbles: [], bubbleTimer: 0,
+  wavePhase: 0
+};
+function windDir() {
+  // wind blows to the right, tilted along with the fan body
+  return { x: Math.cos(st.tilt), y: Math.sin(st.tilt) };
+}
+function updateProps(dt) {
+  const g = st.gust;
+  props.wavePhase += dt * (2 + g * 9);
+  // sailboat: pushed downwind by gust, drifts back when wind drops
+  const B = L.basin;
+  const target = clamp(g, 0, 1.3) / 1.3;
+  const acc = (target * (B.w - 18) - props.boatX) * 2.2 - props.boatV * 2.0 + Math.sin(st.time * 1.7) * g * 3;
+  props.boatV += acc * dt;
+  props.boatX = clamp(props.boatX + props.boatV * dt, 0, B.w - 16);
+  props.sail = lerp(props.sail, clamp(g, 0, 1.2), 1 - Math.pow(0.05, dt));
+  // wind chime on the left: swings right with wind and sways
+  for (let i = 0; i < 3; i++) {
+    const drive = g * (1.6 + i * 0.2) + (g > 0.05 ? Math.sin(st.time * (5 + i * 1.3)) * g * 0.5 : 0);
+    const a = -18 * Math.sin(props.chime[i]) + (drive - props.chime[i]) * 6 - props.chimeV[i] * 1.6;
+    props.chimeV[i] += a * dt;
+    props.chime[i] += props.chimeV[i] * dt;
+  }
+  // paper note / airplane fluttering in the upper middle
+  const n = props.note;
+  if (!n.init) { n.x = W * 0.42; n.y = L.shelfY + 40; n.init = true; }
+  const home = { x: W * 0.40, y: L.shelfY + 42 };
+  n.vx += ((home.x - n.x) * 0.8 + g * 26) * dt - n.vx * 1.2 * dt;
+  n.vy += ((home.y - n.y) * 1.2 - g * 10 + Math.sin(st.time * 3.1) * (2 + g * 30)) * dt - n.vy * 1.5 * dt;
+  n.x += n.vx * dt; n.y += n.vy * dt;
+  n.x = clamp(n.x, 6, W - 40);
+  n.y = clamp(n.y, L.shelfY + 16, hubPos0Y() - 40);
+  n.vr = (Math.sin(st.time * 4) * g * 4 - n.rot * 3) ;
+  n.rot += n.vr * dt * 2;
+  n.rot = clamp(n.rot, -0.8, 0.8);
+  // bubbles
+  props.bubbleTimer -= dt;
+  if (props.bubbleTimer <= 0) {
+    props.bubbleTimer = g > 0.08 ? rnd(0.25, 0.6) / Math.max(0.3, g) : rnd(1.6, 3.0);
+    props.bubbles.push({ x: rnd(8, 26), y: L.floor - 6, vx: rnd(2, 6), vy: -rnd(8, 14), r: Math.random() < 0.4 ? 3 : 2, ph: rnd(0, TAU), life: rnd(6, 9) });
+    if (props.bubbles.length > 18) props.bubbles.shift();
+  }
+  for (let i = props.bubbles.length - 1; i >= 0; i--) {
+    const b = props.bubbles[i];
+    b.ph += dt * 3;
+    b.life -= dt;
+    b.vx += (g * 34 - b.vx) * dt * 1.5;
+    b.vy += (-(8 + g * 6) - b.vy) * dt;
+    b.x += (b.vx + Math.sin(b.ph) * 4) * dt;
+    b.y += b.vy * dt;
+    if (b.life <= 0 || b.x > W + 6 || b.y < -6) props.bubbles.splice(i, 1);
+  }
+}
+
+function drawBubbles() {
+  for (const b of props.bubbles) {
+    const a = clamp(b.life, 0, 1);
+    ctx.globalAlpha = 0.85 * a;
+    const x = Math.round(b.x), y = Math.round(b.y);
+    if (b.r === 3) {
+      px(x - 2, y - 3, 4, 1, "#bfe6ff"); px(x - 3, y - 2, 1, 4, "#bfe6ff"); px(x + 2, y - 2, 1, 4, "#bfe6ff"); px(x - 2, y + 2, 4, 1, "#bfe6ff");
+      px(x - 2, y - 2, 1, 1, "#ffffff");
+    } else {
+      px(x - 1, y - 2, 2, 1, "#bfe6ff"); px(x - 2, y - 1, 1, 2, "#bfe6ff"); px(x + 1, y - 1, 1, 2, "#bfe6ff"); px(x - 1, y + 1, 2, 1, "#bfe6ff");
+      px(x - 1, y - 1, 1, 1, "#ffffff");
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawChime() {
+  const x0 = 16, top = L.shelfY + 12;
+  // hanger bar
+  px(x0 - 1, L.shelfY + 11, 2, 3, "#8a7a60");
+  px(x0 - 9, top + 2, 18, 2, "#a0784a"); px(x0 - 9, top + 2, 18, 1, "#c89868");
+  const lens = [12, 16, 10];
+  const cols = ["#d8dcf0", "#f2c14e", "#8fd0e8"];
+  for (let i = 0; i < 3; i++) {
+    const ax = x0 - 6 + i * 6, ay = top + 4;
+    const ang = props.chime[i];
+    const sway = Math.sin(ang);
+    ctx.save();
+    ctx.translate(ax, ay);
+    ctx.rotate(-ang * 0.6);
+    px(0, 0, 1, 4, "#e8e0c8");
+    const len = lens[i];
+    px(-1, 4, 3, len, COL.outline);
+    px(-1, 4, 2, len - 1, cols[i]);
+    px(-1, 4, 1, len - 1, "#ffffff");
+    ctx.restore();
+  }
+  // clapper
+  const ca = props.chime[1];
+  px(x0 + Math.round(Math.sin(-ca * 0.6) * 12) - 1, top + 16, 3, 3, "#c8453a");
+}
+
+function drawNote() {
+  const n = props.note;
+  if (!n.init) return;
+  ctx.save();
+  ctx.translate(Math.round(n.x), Math.round(n.y));
+  ctx.rotate(n.rot * (0.3 + st.gust));
+  // paper airplane pointing right
+  const R = [["......oo......."],
+             [".....owwo......"],
+             ["....owwwwoo...."],
+             ["..oowwwwwwwwoo."],
+             ["oowwwwwwwwwwwwo"],
+             [".oobwwwwwwwwwwo"],
+             ["...oobbbwwwwoo."],
+             [".....oobbbboo.."],
+             [".......oooo...."]];
+  const pal = { o: "#15131f", w: "#f8f8ff", b: "#b8c0dc" };
+  for (let y = 0; y < R.length; y++) { const row = R[y][0]; for (let x = 0; x < row.length; x++) if (row[x] !== ".") px(x - 7, y - 4, 1, 1, pal[row[x]]); }
+  ctx.restore();
+}
+
+function drawBasin() {
+  const B = L.basin;
+  const g = st.gust;
+  const x0 = B.x, yTop = B.y, w = B.w, h = B.h;
+  // basin tub
+  px(x0 - 1, yTop - 1, w + 2, h + 2, COL.outline);
+  px(x0, yTop, w, h, "#3f7fb5");
+  px(x0, yTop, w, 1, "#6fc3e8");
+  // water
+  const wy = yTop + 2;
+  px(x0 + 1, wy, w - 2, h - 3, "#3a86c8");
+  const amp = 0.4 + g * 1.8;
+  for (let x = 1; x < w - 1; x++) {
+    const yy = wy + Math.round(Math.sin(x * 0.55 + props.wavePhase) * amp * 0.6 + Math.sin(x * 0.23 - props.wavePhase * 0.7) * amp * 0.4);
+    px(x0 + x, yy, 1, 1, "#9fdcff");
+    if (g > 0.5 && (x + Math.floor(props.wavePhase * 2)) % 7 === 0) px(x0 + x, yy - 1, 1, 1, "#e8f7ff");
+  }
+  // basin rim front
+  px(x0, yTop + h - 1, w, 1, "#27527a");
+
+  // boat
+  const bx = Math.round(x0 + 3 + props.boatX);
+  const bob = Math.round(Math.sin(st.time * (2.5 + g * 5)) * (0.5 + g * 1.2));
+  const by = wy + 1 + bob;
+  const tiltB = clamp(props.boatV * 0.02 + g * 0.08, -0.1, 0.25);
+  ctx.save();
+  ctx.translate(bx + 6, by);
+  ctx.rotate(tiltB);
+  // hull
+  px(-6, 0, 12, 3, COL.outline);
+  px(-5, 0, 10, 2, "#d8503c"); px(-5, 0, 10, 1, "#f0705a");
+  px(-6, 2, 12, 1, "#7e2a26");
+  // mast
+  px(0, -11, 1, 11, "#6b4530");
+  // sail: puffs to the right with wind
+  const puff = props.sail;
+  for (let y = 0; y < 9; y++) {
+    const base = Math.round((9 - y) * 0.75);
+    const bulge = Math.round(Math.sin(y / 9 * Math.PI) * puff * 3.5);
+    const left = -base;
+    const right = Math.round(y * 0.15) + bulge;
+    px(left, -10 + y, Math.max(1, right - left + 1), 1, y % 3 === 2 ? "#f0c0c0" : "#fbf8ef");
+  }
+  // flag
+  const fl = Math.round(puff * 3);
+  px(1, -12, 1 + fl, 2, "#f2c14e");
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- doodle blade maker
+const DOODLE_COLORS = ["#ef5b5b", "#f08a3c", "#f2d04b", "#8fdc7a", "#6fc3e8", "#5a6ee0", "#c77dff", "#f49ac2", "#f4f4f4", "#3a3148"];
+const AUTO_COLORS = ["#f2d04b", "#f49ac2", "#8fdc7a", "#6fc3e8", "#f08a3c", "#c77dff"];
+const doodle = { open: false, cells: null, undo: [], color: "#ef5b5b", drawing: false, last: null, ui: {}, autoN: 0 };
+function blankGrid() { return Array.from({ length: GH }, () => Array(GW).fill(".")); }
+function gridCopy(g) { return g.map(r => r.slice()); }
+function openDoodle() {
+  doodle.open = true;
+  doodle.cells = custom && custom.raw ? custom.raw.map(r => r.split("")) : blankGrid();
+  doodle.undo = [];
+  doodle.drawing = false;
+  snd.click();
+}
+function doodleLayout() {
+  const u = doodle.ui;
+  const cell = Math.max(3, Math.min(5, Math.floor((W - 16) / GW), Math.floor((H - 78) / GH)));
+  u.cell = cell;
+  const gw = GW * cell, gh = GH * cell;
+  u.gx = Math.round((W - gw) / 2); u.gy = 8;
+  u.gw = gw; u.gh = gh;
+  const py = u.gy + gh + 6;
+  const n = DOODLE_COLORS.length, pw = Math.min(13, Math.floor((W - 10) / n));
+  const total = pw * n;
+  u.pal = DOODLE_COLORS.map((c, i) => ({ x: Math.round((W - total) / 2) + i * pw, y: py, w: pw - 2, h: 13, c }));
+  const by = py + 18, bh = Math.min(22, H - by - 4);
+  const bw = Math.floor((W - 16) / 4);
+  u.undo = { x: 4, y: by, w: bw, h: bh };
+  u.clear = { x: 8 + bw, y: by, w: bw, h: bh };
+  u.cancel = { x: 12 + 2 * bw, y: by, w: bw, h: bh };
+  u.save = { x: 16 + 3 * bw, y: by, w: W - 20 - 3 * bw, h: bh };
+}
+function doodlePushUndo() {
+  doodle.undo.push(gridCopy(doodle.cells));
+  if (doodle.undo.length > 40) doodle.undo.shift();
+}
+function colorKeyFor(c) { const i = DOODLE_COLORS.indexOf(c); return String.fromCharCode(97 + Math.max(0, i)); }
+function keyColor(k) { const i = k.charCodeAt(0) - 97; return DOODLE_COLORS[i] || "#f4f4f4"; }
+function doodlePaint(cx, cy) {
+  for (let dy = 0; dy <= 1; dy++) for (let dx = 0; dx <= 1; dx++) {
+    const x = cx + dx, y = cy + dy;
+    if (x >= 0 && x < GW && y >= 0 && y < GH) doodle.cells[y][x] = doodle.colorKey;
+  }
+}
+function doodleCellAt(p) {
+  const u = doodle.ui;
+  return { x: Math.floor((p.x - u.gx) / u.cell), y: Math.floor((p.y - u.gy) / u.cell) };
+}
+function doodleLine(a, b) {
+  const steps = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y), 1);
+  for (let i = 0; i <= steps; i++) doodlePaint(Math.round(a.x + (b.x - a.x) * i / steps), Math.round(a.y + (b.y - a.y) * i / steps));
+}
+function doodlePointerDown(p) {
+  doodleLayout();
+  const u = doodle.ui;
+  for (const s of u.pal) if (inBox(p, { x: s.x - 1, y: s.y - 2, w: s.w + 2, h: s.h + 4 })) { doodle.color = s.c; snd.click(); return; }
+  if (inBox(p, u.undo)) { if (doodle.undo.length) doodle.cells = doodle.undo.pop(); snd.click(); return; }
+  if (inBox(p, u.clear)) { doodlePushUndo(); doodle.cells = blankGrid(); snd.click(); return; }
+  if (inBox(p, u.cancel)) { doodle.open = false; snd.click(); return; }
+  if (inBox(p, u.save)) { saveDoodle(); return; }
+  if (p.x >= u.gx - 2 && p.x <= u.gx + u.gw + 2 && p.y >= u.gy - 2 && p.y <= u.gy + u.gh + 2) {
+    doodlePushUndo();
+    doodle.colorKey = colorKeyFor(doodle.color);
+    doodle.drawing = true;
+    const c = doodleCellAt(p);
+    doodlePaint(c.x, c.y);
+    doodle.last = c;
+  }
+}
+function doodlePointerMove(p) {
+  if (!doodle.drawing) return;
+  const c = doodleCellAt(p);
+  doodleLine(doodle.last, c);
+  doodle.last = c;
+}
+
+function autoColor(src) {
+  const g = src.map(r => r.slice());
+  const drawn = (x, y) => x >= 0 && x < GW && y >= 0 && y < GH && src[y][x] !== ".";
+  let count = 0; const cols = {};
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (src[y][x] !== ".") { count++; cols[src[y][x]] = (cols[src[y][x]] || 0) + 1; }
+  if (count === 0) return { cells: g, count };
+  let dom = null, dn = 0;
+  for (const k in cols) if (cols[k] > dn) { dn = cols[k]; dom = k; }
+  let fillKey = dom;
+  const dc = keyColor(dom);
+  if (dc === "#3a3148" || dc === "#f4f4f4") fillKey = colorKeyFor(AUTO_COLORS[doodle.autoN % AUTO_COLORS.length]);
+
+  // seal small gaps (up to ~4 cells) in kid outlines by dilating the drawn pixels for the barrier only
+  const R = 2;
+  const barrier = Array.from({ length: GH }, () => Array(GW).fill(false));
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (drawn(x, y)) {
+    for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+      const xx = x + dx, yy = y + dy;
+      if (xx >= 0 && xx < GW && yy >= 0 && yy < GH) barrier[yy][xx] = true;
+    }
+  }
+  const outside = Array.from({ length: GH }, () => Array(GW).fill(false));
+  const stack = [];
+  for (let x = 0; x < GW; x++) { stack.push([x, 0], [x, GH - 1]); }
+  for (let y = 0; y < GH; y++) { stack.push([0, y], [GW - 1, y]); }
+  while (stack.length) {
+    const [x, y] = stack.pop();
+    if (x < 0 || y < 0 || x >= GW || y >= GH || outside[y][x] || barrier[y][x]) continue;
+    outside[y][x] = true;
+    stack.push([x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]);
+  }
+  // interior = empty cells the outside flood couldn't reach; grow back out through the dilation ring up to the drawn outline
+  const interior = Array.from({ length: GH }, () => Array(GW).fill(false));
+  const q = [];
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (!outside[y][x] && !drawn(x, y) && barrier[y][x] === false) { interior[y][x] = true; q.push([x, y]); }
+  // (cells inside the barrier ring that are not drawn are candidates too if adjacent to core)
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (!outside[y][x] && !drawn(x, y)) {
+    // core cells are those not outside; mark temporarily
+  }
+  const core = [];
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (!outside[y][x] && !drawn(x, y)) core.push([x, y]);
+  // flood from core through non-drawn cells, but never into outside cells
+  const inShape = Array.from({ length: GH }, () => Array(GW).fill(false));
+  const st2 = core.slice();
+  while (st2.length) {
+    const [x, y] = st2.pop();
+    if (x < 0 || y < 0 || x >= GW || y >= GH || inShape[y][x] || outside[y][x] || drawn(x, y)) continue;
+    inShape[y][x] = true;
+    st2.push([x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]);
+  }
+  let interiorN = 0;
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (inShape[y][x]) interiorN++;
+
+  if (interiorN >= 6) {
+    const pts = [];
+    for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (drawn(x, y)) pts.push([x + 0.5, y + 0.5]);
+    const hull = convexHull(pts);
+    for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+      if (!inShape[y][x]) continue;
+      // inside the outline, or in a sealed gap that sits within the overall shape
+      if (interior[y][x] || hull.length < 3 || pointInPoly(x + 0.5, y + 0.5, hull)) g[y][x] = fillKey;
+    }
+    // also fill the sealed gap openings themselves: barrier cells that are not drawn and are surrounded by shape
+  } else {
+    // open outline / scribble: fill the convex hull of the drawn pixels if it is mostly empty
+    const pts = [];
+    for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (drawn(x, y)) pts.push([x + 0.5, y + 0.5]);
+    const hull = convexHull(pts);
+    if (hull.length >= 3) {
+      const inside = [];
+      for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (pointInPoly(x + 0.5, y + 0.5, hull)) inside.push([x, y]);
+      let colored = 0;
+      for (const [x, y] of inside) if (g[y][x] !== ".") colored++;
+      if (inside.length > 0 && colored < inside.length * 0.6) {
+        for (const [x, y] of inside) if (g[y][x] === ".") g[y][x] = fillKey;
+      }
+    }
+  }
+  return { cells: g, count };
+}
+function convexHull(pts) {
+  const p = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (p.length < 3) return p;
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [];
+  for (const q of p) { while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], q) <= 0) lower.pop(); lower.push(q); }
+  const upper = [];
+  for (let i = p.length - 1; i >= 0; i--) { const q = p[i]; while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], q) <= 0) upper.pop(); upper.push(q); }
+  lower.pop(); upper.pop();
+  return lower.concat(upper);
+}
+function pointInPoly(x, y, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+function deriveProps(cells) {
+  const pegX = Math.floor(GW / 2) + 0.5, pegY = GH - 0.5;
+  let n = 0, sumD = 0, minX = GW, maxX = 0;
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+    if (cells[y][x] === "." || cells[y][x] === "o") continue;
+    n++;
+    sumD += Math.hypot(x + 0.5 - pegX, pegY - (y + 0.5));
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+  }
+  if (!n) return { mass: 0.3, r: 6, air: 0.2, drag: 0.3 };
+  const width = maxX - minX + 1;
+  const mass = clamp(n / 75, 0.2, 5.5);
+  const r = clamp((sumD / n) * 0.85, 3, 18);
+  const air = clamp((n / 85) * (0.45 + width / 14), 0.08, 3.2);
+  const drag = clamp(n / 80, 0.2, 4);
+  return { mass: +mass.toFixed(3), r: +r.toFixed(2), air: +air.toFixed(3), drag: +drag.toFixed(3), pixels: n };
+}
+
+function saveDoodle() {
+  let count = 0;
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (doodle.cells[y][x] !== ".") count++;
+  if (count === 0) { doodle.open = false; return; }
+  const raw = doodle.cells.map(r => r.join(""));
+  const res = autoColor(doodle.cells);
+  doodle.autoN++;
+  const g = res.cells.map(r => r.slice());
+  const pc = Math.floor(GW / 2);
+  let lowest = -1;
+  for (let y = GH - 1; y >= 0; y--) { if (g[y].some(c => c !== ".")) { lowest = y; break; } }
+  const stemKey = "s";
+  if (lowest >= 0 && lowest < GH - 3) {
+    let bx = pc, bd = 1e9;
+    for (let y = Math.max(0, lowest - 3); y <= lowest; y++) for (let x = 0; x < GW; x++) if (g[y][x] !== ".") { const d = Math.abs(x - pc) + (lowest - y); if (d < bd) { bd = d; bx = x; } }
+    for (let y = lowest; y < GH; y++) {
+      const t = (y - lowest) / Math.max(1, GH - 1 - lowest);
+      const x = Math.round(bx + (pc - bx) * t);
+      if (g[y][x] === ".") g[y][x] = stemKey;
+      if (x + 1 < GW && g[y][x + 1] === ".") g[y][x + 1] = stemKey;
+    }
+  }
+  const out = g.map(r => r.slice());
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+    if (g[y][x] !== ".") continue;
+    let near = false;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const xx = x + dx, yy = y + dy;
+      if (xx >= 0 && xx < GW && yy >= 0 && yy < GH && g[yy][xx] !== ".") near = true;
+    }
+    if (near) out[y][x] = "o";
+  }
+  const pal = {};
+  for (let i = 0; i < DOODLE_COLORS.length; i++) pal[String.fromCharCode(97 + i)] = DOODLE_COLORS[i];
+  pal.s = "#9aa0c4";
+  custom = { cells: out.map(r => r.join("")), pal, props: deriveProps(out), raw };
+  try { localStorage.setItem("fan_lab_custom_blade", JSON.stringify(custom)); } catch (_) {}
+  for (const k in spriteCache) if (k.startsWith("custom@") || k === "thumb:custom") delete spriteCache[k];
+  selected = "custom";
+  doodle.open = false;
+  layout();
+  snd.snap();
+}
+
+function drawDoodle() {
+  doodleLayout();
+  const u = doodle.ui;
+  ctx.fillStyle = "rgba(10,10,20,0.82)"; ctx.fillRect(0, 0, W, H);
+  px(u.gx - 3, u.gy - 3, u.gw + 6, u.gh + 6, COL.outline);
+  px(u.gx - 2, u.gy - 2, u.gw + 4, u.gh + 4, "#f4efe2");
+  px(u.gx, u.gy, u.gw, u.gh, "#fbf8ef");
+  for (let x = 0; x <= GW; x += 4) px(u.gx + x * u.cell, u.gy, 1, u.gh, "#ece6d6");
+  for (let y = 0; y <= GH; y += 4) px(u.gx, u.gy + y * u.cell, u.gw, 1, "#ece6d6");
+  const c = u.cell;
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+    const k = doodle.cells[y][x];
+    if (k === ".") continue;
+    px(u.gx + x * c, u.gy + y * c, c, c, keyColor(k));
+  }
+  // mounting peg anchor at bottom center, with a stem showing which end attaches
+  const pcx = u.gx + (Math.floor(GW / 2) + 0.5) * c, pcy = u.gy + u.gh;
+  px(pcx - 1, pcy - 4 * c, 2, 3 * c, "#c8c0b0");
+  px(pcx - 2 * c, pcy - c - 1, 4 * c, c + 2, COL.outline);
+  px(pcx - 2 * c + 1, pcy - c, 4 * c - 2, c, "#f2c14e");
+  px(pcx - c, pcy - c - 3, 2 * c, 3, "#ffe08a");
+
+  for (const s of u.pal) {
+    px(s.x - 1, s.y - 1, s.w + 2, s.h + 2, doodle.color === s.c ? "#ffffff" : COL.outline);
+    px(s.x, s.y, s.w, s.h, s.c);
+  }
+  const ub = u.undo;
+  px(ub.x, ub.y + 1, ub.w, ub.h - 1, COL.uiDk); px(ub.x, ub.y, ub.w, ub.h - 2, "#4a4f78");
+  let ix = ub.x + Math.round(ub.w / 2), iy = ub.y + Math.round(ub.h / 2) - 1;
+  px(ix - 4, iy - 1, 9, 2, "#f4f4f4"); px(ix - 4, iy - 4, 2, 4, "#f4f4f4"); px(ix - 6, iy - 2, 2, 2, "#f4f4f4"); px(ix + 3, iy + 1, 2, 3, "#f4f4f4"); px(ix, iy + 3, 4, 2, "#f4f4f4");
+  const cb = u.clear;
+  px(cb.x, cb.y + 1, cb.w, cb.h - 1, COL.uiDk); px(cb.x, cb.y, cb.w, cb.h - 2, "#4a4f78");
+  ix = cb.x + Math.round(cb.w / 2); iy = cb.y + Math.round(cb.h / 2) - 1;
+  for (let k = -4; k <= 4; k++) { px(ix + k, iy + k, 2, 2, "#ff8080"); px(ix + k, iy - k, 2, 2, "#ff8080"); }
+  const xb = u.cancel;
+  px(xb.x, xb.y + 1, xb.w, xb.h - 1, COL.uiDk); px(xb.x, xb.y, xb.w, xb.h - 2, "#3a3e60");
+  ix = xb.x + Math.round(xb.w / 2); iy = xb.y + Math.round(xb.h / 2) - 1;
+  px(ix - 5, iy - 1, 10, 2, "#c8cce0"); px(ix - 4, iy - 3, 2, 2, "#c8cce0"); px(ix - 4, iy + 1, 2, 2, "#c8cce0"); px(ix - 6, iy - 1, 2, 2, "#c8cce0");
+  const sb = u.save;
+  px(sb.x, sb.y + 1, sb.w, sb.h - 1, "#1d5e2c"); px(sb.x, sb.y, sb.w, sb.h - 2, "#3aa552"); px(sb.x, sb.y, sb.w, 2, "#6fdc80");
+  ix = sb.x + Math.round(sb.w / 2); iy = sb.y + Math.round(sb.h / 2);
+  px(ix - 6, iy - 1, 3, 3, "#ffffff"); px(ix - 4, iy + 1, 3, 3, "#ffffff"); px(ix - 2, iy, 3, 3, "#ffffff");
+  px(ix, iy - 2, 3, 3, "#ffffff"); px(ix + 2, iy - 4, 3, 3, "#ffffff"); px(ix + 4, iy - 6, 2, 3, "#ffffff");
+}
 
 // ---------------------------------------------------------------- input
 function toLogical(e) {
@@ -939,9 +1546,20 @@ cv.addEventListener("pointerdown", (e) => {
   try { cv.setPointerCapture(e.pointerId); } catch (_) {}
   const p = toLogical(e);
   const now = performance.now();
+  if (doodle.open) { doodlePointerDown(p); pointer = { id: e.pointerId, kind: "doodle" }; return; }
   if (inBox(p, { x: L.spk.x - 3, y: L.spk.y - 3, w: L.spk.w + 6, h: L.spk.h + 6 })) { snd.toggle(); pointer = { id: e.pointerId, kind: "none" }; return; }
   if (st.tipped && st.standAnim <= 0 && inBox(p, { x: L.stand.x - 3, y: L.stand.y - 3, w: L.stand.w + 6, h: L.stand.h + 6 })) { standUp(); pointer = { id: e.pointerId, kind: "none" }; return; }
-  for (const b of L.tray) if (inBox(p, b)) { selected = b.i; snd.click(); pointer = { id: e.pointerId, kind: "none" }; return; }
+  for (const b of L.tray) if (inBox(p, b)) {
+    if (b.id === "doodle") { pointer = { id: e.pointerId, kind: "doodleBtn" }; return; }
+    if (b.id === "erase") {
+      selected = "erase"; snd.click();
+      pointer = { id: e.pointerId, kind: "eraseDrag", x0: p.x, y0: p.y, x: p.x, y: p.y, dragging: false, snap: -1, touch: e.pointerType !== "mouse" };
+      return;
+    }
+    selected = b.id; snd.click();
+    pointer = { id: e.pointerId, kind: "tray", blade: b.id, x0: p.x, y0: p.y, x: p.x, y: p.y, dragging: false, snap: -1, touch: e.pointerType !== "mouse" };
+    return;
+  }
   for (const b of L.presets) if (inBox(p, b)) { applyPreset(b.n); pointer = { id: e.pointerId, kind: "none" }; return; }
   const k = L.knob;
   if (Math.hypot(p.x - k.cx, p.y - k.cy) <= k.r + 4) {
@@ -957,7 +1575,7 @@ cv.addEventListener("pointerdown", (e) => {
     if (Math.hypot(bx, by) < L.hubUp + 30 && p.y < L.ctlTop) { standUp(); pointer = { id: e.pointerId, kind: "none" }; return; }
   }
   if (r <= 31 && p.y < L.ctlTop) {
-    pointer = { id: e.pointerId, kind: "fan", mode: "pending", x0: p.x, y0: p.y, t0: now, lastA: Math.atan2(fl.y, fl.x), samples: [], lastMove: now, startOmega: st.omega };
+    pointer = { id: e.pointerId, kind: "fan", mode: "pending", erasing: selected === "erase", x0: p.x, y0: p.y, t0: now, lastA: Math.atan2(fl.y, fl.x), samples: [], lastMove: now, startOmega: st.omega };
     const pref = pointer;
     pref.holdTimer = setTimeout(() => { if (pointer === pref && pref.mode === "pending") pref.mode = "hold"; }, 220);
     return;
@@ -969,6 +1587,16 @@ cv.addEventListener("pointermove", (e) => {
   if (!pointer || pointer.id !== e.pointerId) return;
   const p = toLogical(e);
   const now = performance.now();
+  if (pointer.kind === "doodle") { doodlePointerMove(p); return; }
+  if (pointer.kind === "tray" || pointer.kind === "eraseDrag") {
+    pointer.x = p.x; pointer.y = p.y;
+    if (!pointer.dragging && Math.hypot(p.x - pointer.x0, p.y - pointer.y0) > 3) pointer.dragging = true;
+    if (pointer.dragging) {
+      const t = dragTarget(pointer);
+      pointer.snap = nearestSocket(t.x, t.y, 15);
+    }
+    return;
+  }
   if (pointer.kind === "fan") {
     const fl = fanLocal(p);
     const a = Math.atan2(fl.y, fl.x);
@@ -1024,7 +1652,26 @@ function endPointer(e) {
   if (!pointer || pointer.id !== e.pointerId) return;
   const p = toLogical(e);
   const now = performance.now();
-  if (pointer.kind === "fan") {
+  if (pointer.kind === "doodle") {
+    doodle.drawing = false;
+  } else if (pointer.kind === "doodleBtn") {
+    openDoodle();
+  } else if (pointer.kind === "tray") {
+    if (pointer.dragging) {
+      pointer.x = p.x; pointer.y = p.y;
+      const t = dragTarget(pointer);
+      const sl = nearestSocket(t.x, t.y, 15);
+      if (sl >= 0 && !st.tipped) snapBlade(sl, pointer.blade);
+      else if (sl >= 0 && st.tipped) { standUp(); snapBlade(sl, pointer.blade); }
+    }
+  } else if (pointer.kind === "eraseDrag") {
+    if (pointer.dragging) {
+      pointer.x = p.x; pointer.y = p.y;
+      const t = dragTarget(pointer);
+      const sl = nearestSocket(t.x, t.y, 15);
+      if (sl >= 0) removeBlade(sl);
+    }
+  } else if (pointer.kind === "fan") {
     if (pointer.mode === "drag") {
       let sum = 0, t0 = null, t1 = null;
       for (const s of pointer.samples) { if (now - s.t < 140) { sum += s.d; if (t0 === null) t0 = s.t; t1 = s.t; } }
@@ -1036,9 +1683,9 @@ function endPointer(e) {
     } else if (pointer.mode === "pending" && now - pointer.t0 > 220) {
       pointer.mode = "hold";
     } else if (pointer.mode === "pending") {
-      tapSlot(pointer.x0, pointer.y0);
+      // tap on the rotor: only the eraser removes a blade; otherwise taps never change blades
+      if (selected === "erase") { const sl = nearestSocket(pointer.x0, pointer.y0, 14); if (sl >= 0) removeBlade(sl); }
     }
-    // hold release: keep braked omega
   } else if (pointer.kind === "knob") {
     if (!pointer.moved) setKnob(st.knob >= 5 ? 0 : st.knob + 1);
     else st.knobAngle = knobDetentAngle(st.knob);
@@ -1064,7 +1711,7 @@ resize();
 recompute();
 requestAnimationFrame(frame);
 
-window.__fan = { st, slots, get selected() { return selected; }, L, setKnob, applyPreset, standUp, BLADES };
+window.__fan = { st, slots, get selected() { return selected; }, L, setKnob, applyPreset, standUp, BLADES, socketPos, nearestSocket, get custom() { return custom; }, get doodle() { return doodle; }, props, autoColor, pointerSnap() { return pointer ? pointer.snap : null; } };
 
 // ---------------------------------------------------------------- pin guide
 const isAndroid = /Android/i.test(navigator.userAgent);
