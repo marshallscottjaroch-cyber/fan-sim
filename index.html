@@ -1,0 +1,1085 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="icon-192.png">
+<title>Fan Lab</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#1a1c2c">
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; height: 100dvh; overflow: hidden; background: #1a1c2c;
+               overscroll-behavior: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+               font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  #stage { position: fixed; inset: 0; display: block; width: 100%; height: 100%; touch-action: none;
+           image-rendering: pixelated; image-rendering: crisp-edges; }
+  #pin-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.78); display: none; align-items: center; justify-content: center; padding: 20px; z-index: 100; touch-action: none; }
+  #pin-backdrop.open { display: flex; }
+  #pin-card { max-width: 360px; width: 100%; background: #1c1c1c; color: #f2f2f2; border-radius: 16px; padding: 20px; box-sizing: border-box; box-shadow: 0 12px 32px rgba(0,0,0,0.6); }
+  #pin-card h2 { margin: 0 0 10px 0; font-size: 18px; font-weight: 600; }
+  #pin-card p { margin: 0 0 10px 0; font-size: 14px; line-height: 1.45; color: #d0d0d0; }
+  #pin-card strong { color: #fff; }
+  .pin-actions { display: flex; gap: 8px; margin-top: 14px; }
+  .pin-actions button { flex: 1; border: none; border-radius: 10px; padding: 11px 12px; font-size: 14px; font-weight: 600; cursor: pointer; }
+  #pin-ok { background: #fff; color: #111; }
+  #pin-hide { background: rgba(255,255,255,0.14); color: #eee; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+
+<div id="pin-backdrop" role="dialog" aria-modal="true" aria-labelledby="pin-title">
+  <div id="pin-card">
+    <h2 id="pin-title">Pin this app</h2>
+    <p><strong>First time:</strong> Open Android <strong>Settings &gt; Security &gt; App pinning</strong> (or search "pinning") and turn on both pinning and asking for PIN or fingerprint to unpin.</p>
+    <p><strong>Pin now:</strong> Open Recent Apps, tap the Fan Lab icon at the top, and tap <strong>Pin</strong>.</p>
+    <p><strong>Unpin:</strong> Swipe up and hold (or hold Back + Recent), then unlock with your fingerprint or PIN.</p>
+    <div class="pin-actions">
+      <button id="pin-ok" type="button">Got it</button>
+      <button id="pin-hide" type="button">Hide on launch</button>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+(function () {
+// ---------------------------------------------------------------- setup
+const cv = document.getElementById("stage");
+const ctx = cv.getContext("2d");
+let W = 160, H = 280, S = 3;           // logical size and integer scale
+const TAU = Math.PI * 2;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const rnd = (a, b) => a + Math.random() * (b - a);
+function px(x, y, w, h, c) { ctx.fillStyle = c; ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h)); }
+
+const COL = {
+  wall: "#262941", wallLine: "#2e3250", wallDark: "#1c1e30",
+  shelf: "#6b4530", shelfHi: "#8a5a3c", shelfDk: "#45291c",
+  bench: "#8a5a34", benchHi: "#a9703f", benchDk: "#5c3a20", benchEdge: "#3e2616",
+  outline: "#15131f",
+  base: "#c8453a", baseHi: "#e4634f", baseDk: "#7e2a26",
+  metal: "#8d96b8", metalHi: "#bcc4de", metalDk: "#59607f",
+  motor: "#3f7fb5", motorHi: "#62a4d6", motorDk: "#27527a",
+  hub: "#f2c14e", hubHi: "#ffe08a", hubDk: "#a87a22", hubRing: "#3a3148",
+  peg: "#d8dcf0", pegDk: "#6a7090",
+  ui: "#343858", uiHi: "#4a4f78", uiDk: "#1f2138", uiSel: "#f2c14e",
+  panel: "#2a2d48", panelHi: "#3a3e60",
+  white: "#f4f4f4", wind: "#cfe8ff", wind2: "#8fc4ee"
+};
+
+// ---------------------------------------------------------------- blades
+// mass (relative), airflow factor, center-of-mass radius, aerodynamic drag factor
+const BLADES = [
+  { id: "classic", mass: 1.0, air: 1.0, r: 10, drag: 1.0 },
+  { id: "paddle",  mass: 1.8, air: 1.8, r: 11, drag: 1.8 },
+  { id: "saw",     mass: 1.4, air: 0.8, r: 10, drag: 1.3 },
+  { id: "banana",  mass: 1.1, air: 0.9, r: 10, drag: 1.1 },
+  { id: "feather", mass: 0.35, air: 0.35, r: 10, drag: 0.4 },
+  { id: "wrench",  mass: 3.2, air: 0.12, r: 9, drag: 1.6 }
+];
+const P = {
+  classic: [
+    "......oo.......",
+    ".....oppo......",
+    "....oppppo.....",
+    "....oppppdo....",
+    "...opppppdo....",
+    "...opppppddo...",
+    "...opppppddo...",
+    "...opppppddo...",
+    "...oppppppdo...",
+    "....opppppdo...",
+    "....oppppdo....",
+    ".....opppdo....",
+    ".....opppdo....",
+    "......oppdo....",
+    "......oppdo....",
+    ".......opdo....",
+    ".......opdo....",
+    ".......opdo....",
+    ".......opdo....",
+    ".......opdo....",
+    ".......opdo....",
+    "........oo....."
+  ],
+  paddle: [
+    "....oooooooo...",
+    "...opppppppdo..",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "..opppppppppdo.",
+    "...oopppppdoo..",
+    ".....opppdo....",
+    ".....opppdo....",
+    ".....opppdo....",
+    ".....opppdo....",
+    ".....opppdo....",
+    "......oooo....."
+  ],
+  saw: [
+    ".......ooo.....",
+    "......oyyo.....",
+    ".....oyyyo.....",
+    "....oyyyyo.....",
+    "...oyyyyyo.....",
+    "..oyyyyyoo.....",
+    ".oyyyyyyo......",
+    "oyyyyyyyyooo...",
+    "ooyyyyyyyyyyo..",
+    "..ooyyyyyyyyo..",
+    "....ooyyyyyo...",
+    ".....oyyyyyo...",
+    "....oyyyyyo....",
+    "...oyyyyyoo....",
+    "..oyyyyyo......",
+    ".oyyyyyyyooo...",
+    "ooyyyyyyyyyo...",
+    "..ooyyyyyyo....",
+    "....oyyyyoo....",
+    ".....oyyo......",
+    ".....oyyo......",
+    "......oo......."
+  ],
+  banana: [
+    "..........ooo..",
+    ".........oyyo..",
+    "........oyyyo..",
+    ".......oyyyyo..",
+    "......oyyyybo..",
+    ".....oyyyyybo..",
+    "....oyyyyybo...",
+    "...oyyyyybo....",
+    "...oyyyybo.....",
+    "..oyyyybo......",
+    "..oyyyybo......",
+    "..oyyybo.......",
+    "..oyyybo.......",
+    "..oyyybo.......",
+    "...oyybo.......",
+    "...oyybo.......",
+    "...oyybo.......",
+    "....oybo.......",
+    "....oybo.......",
+    "....oybo.......",
+    ".....oyo.......",
+    ".....ooo......."
+  ],
+  feather: [
+    ".......oo......",
+    "......oggo.....",
+    ".....ogkggo....",
+    "....oggkgggo...",
+    "....oggkgggo...",
+    "...ogggkgggdo..",
+    "...ogggkgggdo..",
+    "...oggkggggdo..",
+    "...oggkgggdo...",
+    "....oggkggdo...",
+    "....oggkggdo...",
+    ".....ogkgdo....",
+    ".....ogkgdo....",
+    "......okdo.....",
+    "......okdo.....",
+    "......oko......",
+    "......oko......",
+    "......oko......",
+    "......oko......",
+    "......oko......",
+    "......oko......",
+    ".......o......."
+  ],
+  wrench: [
+    "...oo.....oo...",
+    "..ohho...ohho..",
+    "..ohho...ohho..",
+    "..ohhho.ohhho..",
+    "..ohhhhhhhhho..",
+    "...ohhhhhhhdo..",
+    "....ohhhhhdo...",
+    ".....ohhhdo....",
+    ".....ohhhdo....",
+    ".....ohhhdo....",
+    ".....ohhhdo....",
+    ".....ohhhdo....",
+    ".....ohhhdo....",
+    ".....ohhhdo....",
+    ".....ohhhdo....",
+    ".....ohhhdo....",
+    ".....ohhhdo....",
+    "....ohhhhhdo...",
+    "...ohho.ohhdo..",
+    "...ohho..ohdo..",
+    "...ohho..ohdo..",
+    "....oo....oo..."
+  ]
+};
+const PAL = {
+  classic: { o: "#15131f", p: "#6fc3e8", d: "#3d84b8" },
+  paddle:  { o: "#15131f", p: "#f08a3c", d: "#b85a22" },
+  saw:     { o: "#15131f", p: "#e8e04a", y: "#e8e04a", d: "#a89a22" },
+  banana:  { o: "#15131f", p: "#f5d76e", y: "#f5d76e", b: "#b8902e" },
+  feather: { o: "#15131f", g: "#8fdc7a", k: "#e8f7d8", d: "#4f9a48" },
+  wrench:  { o: "#15131f", h: "#c3c9dc", d: "#7c84a0" }
+};
+const spriteCache = {};
+function sprite(id, scale) {
+  const key = id + "@" + scale;
+  if (spriteCache[key]) return spriteCache[key];
+  const rows = P[id], pal = PAL[id];
+  const w = Math.max(...rows.map(r => r.length)), h = rows.length;
+  const c = document.createElement("canvas");
+  c.width = w * scale; c.height = h * scale;
+  const g = c.getContext("2d");
+  for (let y = 0; y < h; y++) for (let x = 0; x < rows[y].length; x++) {
+    const ch = rows[y][x];
+    if (ch === "." || ch === " ") continue;
+    g.fillStyle = pal[ch] || "#ff00ff";
+    g.fillRect(x * scale, y * scale, scale, scale);
+  }
+  spriteCache[key] = c;
+  return c;
+}
+
+// ---------------------------------------------------------------- state
+const NS = 6;                         // hub slots
+const slots = [null, null, null, null, null, null];
+let selected = 0;                     // 0..5 blade index, 6 = remove
+const st = {
+  hub: -Math.PI / 2, omega: 0,
+  knob: 0, knobAngle: 0,
+  tilt: 0, tiltVel: 0, tipped: false, tipDir: 1, settled: false, fallSide: 0,
+  I: 10, comX: 0, comY: 0, comMag: 0, comAng: 0, mass: 0, airSum: 0, dragSum: 0,
+  airflow: 0, gust: 0, wobble: 0, shake: 0,
+  standAnim: 0, dustTimer: 0, knockPhase: 0, time: 0,
+  ribbonPhase: 0, pinAngle: 0, pinOmega: 0
+};
+const SPEED = [0, 4.5, 8, 11.5, 15, 19];      // rad/s target per knob detent
+const I_HUB = 10, I_BODY = 25;
+const R_BODY = 24;
+const BASE_HALF = 12;
+const TIP_AT = 26 * Math.PI / 180;
+const FALLEN = 85 * Math.PI / 180;
+const KU = 0.03;    // centrifugal imbalance -> rocking acceleration gain
+const KR = 40;      // gravity restoring strength while the base holds
+
+// default: balanced 3 classic blades
+slots[0] = 0; slots[2] = 0; slots[4] = 0;
+
+function recompute() {
+  let I = I_HUB, cx = 0, cy = 0, m = 0, air = 0, dr = 0;
+  for (let i = 0; i < NS; i++) {
+    if (slots[i] === null) continue;
+    const b = BLADES[slots[i]];
+    const a = i * TAU / NS;                  // slot angle in hub frame, 0 = up, clockwise
+    I += b.mass * b.r * b.r;
+    cx += b.mass * b.r * Math.sin(a);
+    cy += -b.mass * b.r * Math.cos(a);
+    m += b.mass; air += b.air; dr += b.drag;
+  }
+  st.I = I; st.comX = cx; st.comY = cy; st.comMag = Math.hypot(cx, cy);
+  st.comAng = Math.atan2(cy, cx);
+  st.mass = m; st.airSum = air; st.dragSum = dr;
+}
+
+// ---------------------------------------------------------------- layout
+const L = {};
+function layout() {
+  const ctlH = clamp(Math.round(H * 0.25), 60, 80);
+  L.ctlTop = H - ctlH;
+  L.benchTop = L.ctlTop - 20;
+  L.floor = L.benchTop;                       // top surface of workbench
+  L.shelfY = Math.max(14, Math.round(L.benchTop * 0.10));
+  L.baseY = L.floor;                          // bottom of fan base
+  L.pivotX = Math.round(W * 0.5);
+  L.pivotY = L.baseY;
+  L.neckLen = Math.round(clamp(L.benchTop * 0.13, 22, 34));
+  L.hubUp = 7 + L.neckLen + 7;                // hub height above base bottom when upright
+  L.hubR = 20;                                // blade-touch radius
+  L.slotR = 8.5;
+  // wind indicator
+  L.windX = Math.round(W * 0.83);
+  // speaker
+  L.spk = { x: W - 17, y: 5, w: 13, h: 13 };
+  // stand-up button
+  L.stand = { x: 4, y: 5, w: 18, h: 18 };
+  // controls
+  const top = L.ctlTop;
+  L.tray = [];
+  const n = 7, gap = 2, bw = Math.floor((W - gap * (n + 1)) / n);
+  const trayH = Math.round(ctlH * 0.46);
+  for (let i = 0; i < n; i++) L.tray.push({ x: gap + i * (bw + gap), y: top + 3, w: bw, h: trayH, i });
+  const row2Y = top + 3 + trayH + 3;
+  const row2H = ctlH - (row2Y - top) - 3;
+  L.knob = { cx: W - 4 - Math.round(row2H / 2) - 1, cy: row2Y + Math.round(row2H / 2), r: Math.round(row2H / 2) };
+  const left = 3, right = L.knob.cx - L.knob.r - 5;
+  const presets = [1, 2, 3, 4, 6];
+  const pg = 2, pw = Math.floor((right - left - pg * (presets.length - 1)) / presets.length);
+  L.presets = presets.map((p, i) => ({ x: left + i * (pw + pg), y: row2Y, w: pw, h: row2H, n: p }));
+}
+function resize() {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  W = 160;
+  S = Math.max(1, Math.floor(vw / W));
+  if (vw / W < 1.5) { W = Math.round(vw); S = 1; }
+  H = Math.max(200, Math.round(vh / (vw / W)));
+  cv.width = W; cv.height = H;
+  ctx.imageSmoothingEnabled = false;
+  layout();
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", () => setTimeout(resize, 200));
+
+// ---------------------------------------------------------------- particles
+const parts = [];
+function spawn(p) { if (parts.length < 260) parts.push(p); }
+function dustPuff(x, y, n, spread) {
+  for (let i = 0; i < n; i++) spawn({ k: "dust", x: x + rnd(-3, 3), y: y + rnd(-2, 1), vx: rnd(-spread, spread), vy: rnd(-spread * 0.8, -2), life: rnd(0.5, 1.1), max: 1.1, c: Math.random() < 0.5 ? "#d8c8a8" : "#b8a888" });
+}
+
+// hub world position & orientation
+function hubPos() {
+  const a = st.tilt;
+  const up = L.hubUp;
+  return { x: L.pivotX + Math.sin(a) * up, y: L.pivotY - Math.cos(a) * up - tiltLift() };
+}
+
+// ---------------------------------------------------------------- physics
+let pointer = null;       // active pointer state
+function step(dt) {
+  st.time += dt;
+  recompute();
+  const dragging = pointer && pointer.kind === "fan" && pointer.mode === "drag";
+
+  // --- rotation
+  if (dragging) {
+    // angle follows finger (set in pointermove); omega estimated there
+  } else if (pointer && pointer.kind === "fan" && pointer.mode === "hold") {
+    st.omega *= Math.pow(0.002, dt);          // finger brakes spinning blades
+  } else {
+    let torque = 0;
+    const motorOn = st.knob > 0 && !st.tipped && st.standAnim <= 0;
+    if (motorOn) {
+      const target = SPEED[st.knob];
+      torque = clamp(300 * (target - st.omega), -2500, 2500);
+    }
+    const drag = (0.6 + 0.35 * st.dragSum) * st.omega * Math.abs(st.omega);
+    let fric = st.omega ? 6 * Math.sign(st.omega) : 0;
+    if (st.tipped && st.omega) fric += 60 * Math.sign(st.omega);       // scraping on the bench
+    const newOmega = st.omega + (torque - drag - fric) / st.I * dt;
+    if (!motorOn && st.omega !== 0 && Math.sign(newOmega) !== Math.sign(st.omega)) st.omega = 0;
+    else st.omega = newOmega;
+    if (!motorOn && Math.abs(st.omega) < 0.05) st.omega = 0;
+  }
+  st.omega = clamp(st.omega, -40, 40);
+  st.hub += st.omega * dt;
+
+  // --- imbalance & tilt
+  const phase = st.hub + st.comAng;          // world direction of COM offset (comAng measured from +x)
+  // comAng is atan2(cy, cx) with hub frame angles; hub rotation adds st.hub - (-PI/2)
+  const comWorld = st.hub + Math.PI / 2 + st.comAng;
+  const Fc = st.comMag * st.omega * st.omega;          // centrifugal magnitude
+  const Fx = Fc * Math.cos(comWorld);                  // horizontal component
+  st.wobble = Fc / 900;                                // normalized ~0..1+
+
+  if (st.standAnim > 0) {
+    st.standAnim -= dt * 2.2;
+    const t = 1 - Math.max(0, st.standAnim);
+    st.tilt = st.fallSide * FALLEN * (1 - t) * (1 - t);
+    st.tiltVel = 0;
+    if (st.standAnim <= 0) { st.tilt = 0; st.tipped = false; st.settled = false; st.fallSide = 0; }
+  } else if (!st.tipped) {
+      let acc = KU * Fx - KR * Math.sin(st.tilt) - 6.0 * st.tiltVel;   // imbalance rock + gravity restoring + damping
+    st.tiltVel += acc * dt;
+    st.tilt += st.tiltVel * dt;
+    if (Math.abs(st.tilt) > TIP_AT) {
+      st.tipped = true;
+      st.tipDir = Math.sign(st.tilt) || 1;
+      st.fallSide = st.tipDir;
+    }
+    if (Math.abs(st.tilt) < 0.002 && Math.abs(st.tiltVel) < 0.01 && Fc < 1) { st.tilt = 0; st.tiltVel = 0; }
+  } else {
+    // tipped: gravity pulls it over toward ±85°
+    const target = st.tipDir * FALLEN;
+    let acc = st.tipDir * 38 * Math.cos(Math.abs(st.tilt)) * 1.2;
+    acc += -3.0 * st.tiltVel;
+    // small rocking from imbalance while falling
+    acc += 0.004 * KU * Fx;
+    st.tiltVel += acc * dt;
+    st.tilt += st.tiltVel * dt;
+    if (Math.abs(st.tilt) >= FALLEN) {
+      st.tilt = target;
+      if (Math.abs(st.tiltVel) > 0.6) {
+        if (!st.settled || Math.abs(st.tiltVel) > 1.2) { dustPuff(L.pivotX + st.tipDir * (L.hubUp + 6), L.floor - 3, 14, 26); snd.thud(Math.min(1, Math.abs(st.tiltVel) / 4)); }
+        st.tiltVel = -st.tiltVel * 0.28;
+      } else { st.tiltVel = 0; st.settled = true; }
+    }
+    // if somehow pushed back upright (not expected), recover
+    if (Math.abs(st.tilt) < TIP_AT * 0.6 && Math.sign(st.tiltVel) !== st.tipDir) { st.tipped = false; }
+  }
+
+  // rattle shake
+  const shakeAmt = st.tipped ? 0 : clamp((st.wobble - 0.25) * 2.2, 0, 2.2);
+  st.shake = lerp(st.shake, shakeAmt, 0.2);
+  // rhythmic knock
+  if (!st.tipped && st.shake > 0.15) {
+    const k = Math.sin(comWorld);
+    if (st.knockPhase <= 0 && k > 0) { snd.knock(clamp(st.shake, 0.1, 1)); st.knockPhase = 1; }
+    if (k < 0) st.knockPhase = 0;
+  }
+
+  // --- airflow
+  let flow = Math.abs(st.omega) * st.airSum / 3;       // normalized-ish
+  flow = flow / 19;                                    // ~1 at speed 5 with 3 classic
+  if (st.tipped) flow *= 0.25;
+  flow *= Math.max(0, Math.cos(st.tilt));
+  st.airflow = flow;
+  st.gust = lerp(st.gust, flow, 1 - Math.pow(0.02, dt));
+
+  // wind particles
+  const hp = hubPos();
+  const rate = clamp(st.gust * 40, 0, 60);
+  if (Math.random() < rate * dt) {
+    const a = st.tilt;
+    const dirx = Math.cos(a), diry = Math.sin(a);      // fan blows to the right, tilted with body
+    const off = rnd(-14, 14);
+    const sx = hp.x + dirx * 22 - diry * off, sy = hp.y + diry * 22 + dirx * off;
+    const sp = 30 + st.gust * 70;
+    if (Math.random() < 0.3) spawn({ k: "leaf", x: sx, y: sy, vx: dirx * sp * 0.7, vy: diry * sp * 0.7, life: rnd(1.2, 2), max: 2, ph: rnd(0, TAU), c: ["#d8a24a", "#b8703a", "#8fbf5a"][Math.floor(rnd(0, 3))] });
+    else spawn({ k: "streak", x: sx, y: sy, vx: dirx * sp, vy: diry * sp + rnd(-4, 4), life: rnd(0.6, 1.2), max: 1.2, len: rnd(3, 7), c: Math.random() < 0.5 ? COL.wind : COL.wind2 });
+  }
+  // tipped fan blows upward-ish dust along bench
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.life -= dt;
+    if (p.k === "dust") { p.vy += 30 * dt; p.vx *= Math.pow(0.3, dt); }
+    if (p.k === "leaf") { p.ph += dt * 8; p.vy += Math.sin(p.ph) * 30 * dt + 6 * dt; p.vx += st.gust * 10 * dt; }
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    if (p.k === "dust" && p.y > L.floor - 1) { p.y = L.floor - 1; p.vy = 0; p.vx *= 0.8; }
+    if (p.life <= 0 || p.x > W + 10 || p.x < -10) parts.splice(i, 1);
+  }
+
+  // ribbon & pinwheel
+  st.ribbonPhase += dt * (3 + st.gust * 14);
+  st.pinOmega = lerp(st.pinOmega, st.gust * 16, 1 - Math.pow(0.05, dt));
+  st.pinAngle += st.pinOmega * dt;
+
+  snd.update(dt);
+}
+
+// ---------------------------------------------------------------- drawing helpers
+function drawSpriteRot(img, x, y, angle, ax, ay) {
+  ctx.save();
+  ctx.translate(Math.round(x), Math.round(y));
+  ctx.rotate(angle);
+  ctx.drawImage(img, -ax, -ay);
+  ctx.restore();
+}
+
+function drawBackground() {
+  px(0, 0, W, H, COL.wall);
+  // pixel grid / brick lines
+  for (let y = 8; y < L.benchTop; y += 12) px(0, y, W, 1, COL.wallLine);
+  for (let y = 8, r = 0; y < L.benchTop; y += 12, r++) {
+    const off = (r % 2) * 12;
+    for (let x = off; x < W; x += 24) px(x, y, 1, 12, COL.wallLine);
+  }
+  // shelf with pixel props
+  const sy = L.shelfY;
+  px(0, sy + 8, W, 3, COL.shelf); px(0, sy + 8, W, 1, COL.shelfHi); px(0, sy + 11, W, 1, COL.shelfDk);
+  px(6, sy + 11, 2, 3, COL.shelfDk); px(W - 9, sy + 11, 2, 3, COL.shelfDk);
+  // jars / tools on shelf
+  px(10, sy + 2, 6, 6, "#c8654a"); px(10, sy + 2, 6, 1, "#e8886a"); px(11, sy + 1, 4, 1, "#8a8fa8");
+  px(20, sy + 1, 5, 7, "#5aa0c8"); px(21, sy + 0, 3, 1, "#bcc4de");
+  px(W - 62, sy + 3, 10, 5, "#d8b04a"); px(W - 62, sy + 3, 10, 1, "#f0cc70");
+  px(W - 48, sy + 0, 2, 8, "#9aa0b8"); px(W - 50, sy - 1, 6, 2, "#9aa0b8");
+  // workbench
+  px(0, L.benchTop, W, 5, COL.bench); px(0, L.benchTop, W, 1, COL.benchHi);
+  px(0, L.benchTop + 5, W, 1, COL.benchEdge);
+  for (let x = 4; x < W; x += 17) px(x, L.benchTop + 2, 8, 1, COL.benchDk);
+  px(0, L.benchTop + 6, W, L.ctlTop - L.benchTop - 6, COL.benchDk);
+  px(6, L.benchTop + 6, 3, L.ctlTop - L.benchTop - 6, "#4a2d18"); px(W - 10, L.benchTop + 6, 3, L.ctlTop - L.benchTop - 6, "#4a2d18");
+}
+
+function drawWindIndicator() {
+  const g = st.gust;
+  const sy = L.shelfY;
+  // pinwheel mounted under the right end of the shelf
+  const pwX = W - 24, pwY = sy + 24;
+  px(pwX, sy + 11, 1, 13, "#8a7a60");
+  const cols = ["#f2c14e", "#ef5b5b", "#6fc3e8", "#8fdc7a"];
+  for (let k = 0; k < 4; k++) {
+    const a = st.pinAngle + k * Math.PI / 2;
+    ctx.save(); ctx.translate(pwX, pwY); ctx.rotate(a);
+    px(0, -1, 7, 3, cols[k]); px(5, -3, 2, 3, cols[k]);
+    ctx.restore();
+  }
+  px(pwX - 1, pwY - 1, 2, 2, "#3a3148");
+
+  // streamer ribbon hanging from the shelf, blown to the right by the gust
+  const rx = W - 36, ry = sy + 12;
+  px(rx - 2, ry - 1, 4, 2, "#d8c070");
+  const bend = clamp(g * 1.25, 0, 1.3);          // 0 = hangs straight down
+  const segs = 12, segLen = 2.2;
+  let cxp = rx, cyp = ry;
+  const colors = ["#ef5b5b", "#f4f4f4"];
+  ctx.save();
+  for (let i = 0; i < segs; i++) {
+    const t = i / segs;
+    const flutter = g > 0.04 ? Math.sin(st.ribbonPhase - i * 0.75) * (0.12 + 0.45 * bend) * (0.3 + t) : Math.sin(st.time * 1.6 + i * 0.5) * 0.04;
+    // ang 0 = straight down; positive = toward the right (downwind)
+    const ang = bend * (0.55 + 0.5 * t) + flutter;
+    const nx = cxp + Math.sin(ang) * segLen, ny = cyp + Math.cos(ang) * segLen;
+    const c = colors[Math.floor(i / 2) % 2];
+    const th = i > segs - 3 ? 2 : 3;
+    const steps = 3;
+    for (let q = 0; q <= steps; q++) {
+      const ix = cxp + (nx - cxp) * q / steps, iy = cyp + (ny - cyp) * q / steps;
+      // thickness perpendicular to segment
+      px(ix - Math.cos(ang) * th / 2, iy + Math.sin(ang) * th / 2, Math.abs(Math.cos(ang)) > 0.5 ? th : 1.5, Math.abs(Math.cos(ang)) > 0.5 ? 1.5 : th, c);
+    }
+    cxp = nx; cyp = ny;
+  }
+  ctx.restore();
+}
+function hubPos0Y() { return L.pivotY - L.hubUp; }
+
+function drawParticles(kind) {
+  for (const p of parts) {
+    if (kind === "dust" ? p.k !== "dust" : p.k === "dust") continue;
+    const a = clamp(p.life / p.max, 0, 1);
+    ctx.globalAlpha = a;
+    if (p.k === "streak") {
+      const l = p.len * (0.5 + st.gust);
+      const sp = Math.hypot(p.vx, p.vy) || 1;
+      const ex = p.x - p.vx / sp * l, ey = p.y - p.vy / sp * l;
+      ctx.strokeStyle = p.c; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(Math.round(p.x) + 0.5, Math.round(p.y) + 0.5); ctx.lineTo(Math.round(ex) + 0.5, Math.round(ey) + 0.5); ctx.stroke();
+    } else if (p.k === "leaf") {
+      px(p.x, p.y, 2, 2, p.c);
+    } else {
+      const s = p.life > 0.5 ? 2 : 1;
+      px(p.x, p.y, s, s, p.c);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function tiltLift() {
+  // keep the lowest part of the tilted fan resting on the bench instead of sinking into it
+  const a = st.tilt, sa = Math.sin(a), ca = Math.cos(a);
+  let low = 0;
+  const pts = [[-15, 0], [15, 0], [-14, -7], [14, -7]];
+  const hy = -L.hubUp;
+  for (let i = 0; i < NS; i++) {
+    if (slots[i] === null) continue;
+    const b = st.hub + i * TAU / NS;          // blade direction (0 = up)
+    for (const rr of [12, 24]) pts.push([Math.sin(b) * rr, hy - Math.cos(b) * rr]);
+  }
+  pts.push([0, hy + 8]);
+  for (const [x, y] of pts) low = Math.max(low, x * sa + y * ca);
+  return Math.max(0, low);
+}
+
+function drawFan() {
+  const jx = st.shake > 0 ? Math.round(Math.sin(st.time * 70) * st.shake) : 0;
+  ctx.save();
+  ctx.translate(L.pivotX + jx, L.pivotY - tiltLift());
+  ctx.rotate(st.tilt);
+
+  // base
+  px(-14, -4, 28, 4, COL.base); px(-14, -4, 28, 1, COL.baseHi);
+  px(-15, -1, 30, 1, COL.baseDk);
+  px(-12, -7, 24, 3, COL.baseDk); px(-12, -7, 24, 1, COL.base);
+  px(-10, -3, 3, 1, "#ffe0a0");      // power light
+  if (st.knob > 0 && !st.tipped) px(-10, -3, 1, 1, "#7dff7d"); else px(-10, -3, 1, 1, "#552222");
+  // neck
+  const neckTop = -(7 + L.neckLen);
+  px(-2, neckTop, 5, L.neckLen + 1, COL.metal); px(-2, neckTop, 1, L.neckLen + 1, COL.metalHi); px(2, neckTop, 1, L.neckLen + 1, COL.metalDk);
+  // motor housing behind hub
+  const hy = -(L.hubUp);
+  px(-7, hy - 6, 12, 12, COL.outline);
+  px(-6, hy - 5, 10, 10, COL.motor); px(-6, hy - 5, 10, 2, COL.motorHi); px(-6, hy + 3, 10, 2, COL.motorDk);
+  px(4, hy - 4, 6, 8, COL.motorDk);   // rear motor can
+  // oscillation knob on top
+  px(-1, hy - 9, 3, 3, COL.metalDk);
+
+  // blades: rotate around hub
+  ctx.save();
+  ctx.translate(0, hy);
+  const fast = Math.abs(st.omega) > 11;
+  for (let i = 0; i < NS; i++) {
+    if (slots[i] === null) continue;
+    const a = st.hub + i * TAU / NS;
+    const img = sprite(BLADES[slots[i]].id, 1);
+    ctx.save();
+    ctx.rotate(a);
+    if (fast) ctx.globalAlpha = 0.75;
+    ctx.drawImage(img, -7, -img.height - 3);
+    if (fast) { ctx.globalAlpha = 0.25; ctx.rotate(-Math.sign(st.omega) * 0.35); ctx.drawImage(img, -7, -img.height - 3); }
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+  // slot pegs ring
+  for (let i = 0; i < NS; i++) {
+    const a = st.hub + i * TAU / NS - Math.PI / 2;
+    const sx = Math.cos(a) * L.slotR, sy = Math.sin(a) * L.slotR;
+    if (slots[i] === null) { px(sx - 1, sy - 1, 3, 3, COL.hubRing); px(sx, sy, 1, 1, "#8a86a8"); }
+  }
+  // hub
+  for (let y = -5; y <= 5; y++) for (let x = -5; x <= 5; x++) {
+    const d = Math.hypot(x, y);
+    if (d <= 5.2) px(x, y, 1, 1, d > 4.2 ? COL.outline : (x + y < -3 ? COL.hubHi : (x + y > 3 ? COL.hubDk : COL.hub)));
+  }
+  px(-1, -1, 2, 2, COL.hubDk);
+  // occupied slot bolts on hub edge
+  for (let i = 0; i < NS; i++) {
+    if (slots[i] === null) continue;
+    const a = st.hub + i * TAU / NS - Math.PI / 2;
+    px(Math.cos(a) * 4 - 0.5, Math.sin(a) * 4 - 0.5, 1, 1, "#6a4a10");
+  }
+  ctx.restore();
+
+  // sweat / shake lines when wobbling hard
+  if (st.shake > 0.5 && !st.tipped) {
+    const s = Math.floor(st.time * 12) % 2;
+    px(-24 - s, hy - 8, 1, 4, "#ffffff"); px(-27 + s, hy - 2, 1, 5, "#ffffff");
+    px(22 + s, hy - 9, 1, 4, "#ffffff"); px(25 - s, hy - 3, 1, 5, "#ffffff");
+    px(12, hy - 18, 2, 3, "#8fd0ff"); px(12, hy - 19, 1, 1, "#8fd0ff");
+  }
+  ctx.restore();
+
+  // slot tap hints when stopped: small pulsing rings on empty slots
+  if (Math.abs(st.omega) < 0.6 && !st.tipped && Math.abs(st.tilt) < 0.05) {
+    const hp = hubPos();
+    const pulse = (Math.sin(st.time * 4) + 1) / 2;
+    for (let i = 0; i < NS; i++) {
+      const a = st.hub + i * TAU / NS - Math.PI / 2;
+      const sx = hp.x + Math.cos(a) * (L.slotR + 4), sy = hp.y + Math.sin(a) * (L.slotR + 4);
+      if (slots[i] === null) { ctx.globalAlpha = 0.25 + 0.35 * pulse; px(sx, sy, 1, 1, "#ffffff"); ctx.globalAlpha = 1; }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- UI
+const DIGITS = {
+  "0": ["###", "#.#", "#.#", "#.#", "###"], "1": [".#.", "##.", ".#.", ".#.", "###"], "2": ["###", "..#", "###", "#..", "###"],
+  "3": ["###", "..#", "###", "..#", "###"], "4": ["#.#", "#.#", "###", "..#", "..#"], "5": ["###", "#..", "###", "..#", "###"],
+  "6": ["###", "#..", "###", "#.#", "###"]
+};
+function digit(ch, x, y, c, sc) {
+  const d = DIGITS[ch]; if (!d) return;
+  sc = sc || 1;
+  for (let yy = 0; yy < 5; yy++) for (let xx = 0; xx < 3; xx++) if (d[yy][xx] === "#") px(x + xx * sc, y + yy * sc, sc, sc, c);
+}
+
+function button(b, sel) {
+  px(b.x, b.y + 1, b.w, b.h - 1, COL.uiDk);
+  px(b.x, b.y, b.w, b.h - 2, sel ? "#5a5480" : COL.ui);
+  px(b.x, b.y, b.w, 1, sel ? "#8a80b8" : COL.uiHi);
+  if (sel) {
+    px(b.x, b.y, b.w, 1, COL.uiSel); px(b.x, b.y + b.h - 2, b.w, 1, COL.uiSel);
+    px(b.x, b.y, 1, b.h - 1, COL.uiSel); px(b.x + b.w - 1, b.y, 1, b.h - 1, COL.uiSel);
+  }
+}
+
+function drawControls() {
+  px(0, L.ctlTop, W, H - L.ctlTop, COL.panel);
+  px(0, L.ctlTop, W, 1, COL.panelHi);
+  for (const b of L.tray) {
+    button(b, selected === b.i);
+    const cx = b.x + b.w / 2, cy = b.y + b.h / 2 - 1;
+    if (b.i < 6) {
+      const img = sprite(BLADES[b.i].id, 1);
+      const sc = b.h >= 30 && b.w >= 19 ? 1 : 1;
+      ctx.drawImage(img, Math.round(cx - img.width / 2), Math.round(cy - img.height / 2));
+    } else {
+      // eraser icon
+      ctx.save(); ctx.translate(Math.round(cx), Math.round(cy)); ctx.rotate(-0.6);
+      px(-6, -3, 12, 7, "#15131f"); px(-5, -2, 10, 5, "#f0a0b8"); px(-5, -2, 4, 5, "#f4f4f4"); px(-5, 2, 10, 1, "#b86880");
+      ctx.restore();
+      // small x
+      px(b.x + b.w - 6, b.y + 2, 1, 1, "#ff6060"); px(b.x + b.w - 4, b.y + 2, 1, 1, "#ff6060"); px(b.x + b.w - 5, b.y + 3, 1, 1, "#ff6060");
+      px(b.x + b.w - 6, b.y + 4, 1, 1, "#ff6060"); px(b.x + b.w - 4, b.y + 4, 1, 1, "#ff6060");
+    }
+  }
+  const count = slots.filter(s => s !== null).length;
+  for (const b of L.presets) {
+    button(b, count === b.n);
+    const sc = b.h >= 22 ? 2 : 1;
+    digit(String(b.n), Math.round(b.x + b.w / 2 - 1.5 * sc), Math.round(b.y + b.h / 2 - 2.5 * sc - 0.5), count === b.n ? COL.uiSel : "#e8e8f4", sc);
+  }
+  drawKnob();
+}
+
+function drawKnob() {
+  const k = L.knob, r = k.r;
+  // dial ticks 0..5
+  for (let i = 0; i <= 5; i++) {
+    const a = knobDetentAngle(i);
+    const tx = k.cx + Math.sin(a) * (r + 2), ty = k.cy - Math.cos(a) * (r + 2);
+    px(tx, ty, 1, 1, i <= st.knob && i > 0 ? "#f2c14e" : "#8a8fb8");
+  }
+  for (let y = -r; y <= r; y++) for (let x = -r; x <= r; x++) {
+    const d = Math.hypot(x, y);
+    if (d <= r) px(k.cx + x, k.cy + y, 1, 1, d > r - 1.2 ? COL.outline : d > r - 2.5 ? "#6a7090" : (x + y < -r * 0.6 ? "#c0c6e0" : "#9aa2c4"));
+  }
+  for (let y = -r + 3; y <= r - 3; y++) for (let x = -r + 3; x <= r - 3; x++) {
+    const d = Math.hypot(x, y);
+    if (d <= r - 3) px(k.cx + x, k.cy + y, 1, 1, d > r - 4.2 ? "#4a5070" : "#7c84a8");
+  }
+  const a = st.knobAngle;
+  for (let s = 1; s <= r - 2; s++) {
+    const ix = k.cx + Math.sin(a) * s, iy = k.cy - Math.cos(a) * s;
+    px(ix - 1, iy - 1, 2, 2, s > r - 5 ? (st.knob ? "#ff5a4a" : "#3a3f5a") : "#2a2d48");
+  }
+  // tiny detent number under pointer? show speed as colored dots instead: none
+  const sc = 1;
+  digit(String(st.knob), k.cx - 1, k.cy + r - 6, st.knob ? "#ffe08a" : "#c8cce0", sc);
+}
+function knobDetentAngle(i) { return (-135 + i * 54) * Math.PI / 180; }
+
+function drawSpeaker() {
+  const b = L.spk;
+  px(b.x, b.y, b.w, b.h, "rgba(0,0,0,0.35)");
+  const x = b.x + 2, y = b.y + 3;
+  const c = snd.on ? "#f4f4f4" : "#8a8fb0";
+  px(x, y + 2, 2, 3, c); px(x + 2, y + 1, 1, 5, c); px(x + 3, y, 1, 7, c);
+  if (snd.on) { px(x + 5, y + 2, 1, 3, c); px(x + 7, y + 1, 1, 5, c); }
+  else { px(x + 5, y + 1, 1, 1, "#ff6060"); px(x + 7, y + 3, 1, 1, "#ff6060"); px(x + 6, y + 2, 1, 3, "#ff6060"); px(x + 5, y + 5, 1, 1, "#ff6060"); px(x + 7, y + 1, 1, 1, "#ff6060"); }
+}
+
+function drawStandButton() {
+  if (!st.tipped || st.standAnim > 0) return;
+  const b = L.stand;
+  const pulse = (Math.sin(st.time * 6) + 1) / 2;
+  px(b.x - 1, b.y - 1, b.w + 2, b.h + 2, COL.outline);
+  px(b.x, b.y, b.w, b.h, pulse > 0.5 ? "#5cc46a" : "#3f9a50");
+  px(b.x, b.y, b.w, 1, "#8ae89a");
+  // upright fan icon with circular arrow
+  const cx = b.x + 9, cy = b.y + 12;
+  px(cx - 4, cy, 8, 2, "#f4f4f4"); px(cx - 1, cy - 4, 2, 4, "#f4f4f4");
+  px(cx - 3, cy - 8, 6, 5, "#f4f4f4"); px(cx - 1, cy - 6, 2, 2, "#3f9a50");
+  // arrow
+  px(b.x + 2, b.y + 2, 5, 1, "#fff4a0"); px(b.x + 2, b.y + 2, 1, 4, "#fff4a0"); px(b.x + 1, b.y + 5, 3, 1, "#fff4a0");
+}
+
+function render() {
+  drawBackground();
+  drawParticles("wind");
+  drawWindIndicator();
+  drawFan();
+  drawParticles("dust");
+  drawSpeaker();
+  drawStandButton();
+  drawControls();
+}
+
+// ---------------------------------------------------------------- sound
+const snd = {
+  on: false, ctx: null, windGain: null, humGain: null, humOsc: null, noiseBuf: null, knockPhase: 0,
+  init() {
+    if (this.ctx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const c = this.ctx = new AC();
+    const len = c.sampleRate * 2;
+    const buf = c.createBuffer(1, len, c.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    this.noiseBuf = buf;
+    const src = c.createBufferSource(); src.buffer = buf; src.loop = true;
+    const bp = c.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 600; bp.Q.value = 0.6;
+    this.windFilter = bp;
+    this.windGain = c.createGain(); this.windGain.gain.value = 0;
+    src.connect(bp); bp.connect(this.windGain); this.windGain.connect(c.destination); src.start();
+    const o = c.createOscillator(); o.type = "sawtooth"; o.frequency.value = 60;
+    const lp = c.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 220;
+    this.humGain = c.createGain(); this.humGain.gain.value = 0;
+    o.connect(lp); lp.connect(this.humGain); this.humGain.connect(c.destination); o.start();
+    this.humOsc = o;
+  },
+  toggle() {
+    this.init();
+    this.on = !this.on;
+    if (this.ctx && this.ctx.state === "suspended") this.ctx.resume();
+  },
+  update() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    const sp = Math.abs(st.omega) / 19;
+    const g = this.on ? 1 : 0;
+    this.windGain.gain.setTargetAtTime(g * clamp(st.gust, 0, 1.5) * 0.16, t, 0.1);
+    this.windFilter.frequency.setTargetAtTime(400 + st.gust * 900, t, 0.1);
+    const motor = st.knob > 0 && !st.tipped ? 1 : 0.25;
+    this.humGain.gain.setTargetAtTime(g * clamp(sp, 0, 1.3) * 0.035 * motor, t, 0.1);
+    this.humOsc.frequency.setTargetAtTime(45 + sp * 70, t, 0.1);
+  },
+  knock(v) {
+    if (!this.on || !this.ctx) return;
+    const c = this.ctx, t = c.currentTime;
+    const s = c.createBufferSource(); s.buffer = this.noiseBuf;
+    const f = c.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 900;
+    const gn = c.createGain(); gn.gain.setValueAtTime(0.25 * v, t); gn.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+    s.connect(f); f.connect(gn); gn.connect(c.destination); s.start(t); s.stop(t + 0.08);
+  },
+  thud(v) {
+    if (!this.on || !this.ctx) return;
+    const c = this.ctx, t = c.currentTime;
+    const o = c.createOscillator(); o.type = "triangle"; o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.25);
+    const gn = c.createGain(); gn.gain.setValueAtTime(0.5 * Math.max(0.3, v), t); gn.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+    o.connect(gn); gn.connect(c.destination); o.start(t); o.stop(t + 0.32);
+    const s = c.createBufferSource(); s.buffer = this.noiseBuf;
+    const f = c.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 500;
+    const ng = c.createGain(); ng.gain.setValueAtTime(0.3, t); ng.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+    s.connect(f); f.connect(ng); ng.connect(c.destination); s.start(t); s.stop(t + 0.16);
+  },
+  click() {
+    if (!this.on || !this.ctx) return;
+    const c = this.ctx, t = c.currentTime;
+    const o = c.createOscillator(); o.type = "square"; o.frequency.value = 880;
+    const gn = c.createGain(); gn.gain.setValueAtTime(0.05, t); gn.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
+    o.connect(gn); gn.connect(c.destination); o.start(t); o.stop(t + 0.06);
+  }
+};
+
+// ---------------------------------------------------------------- actions
+function standUp() {
+  if (!st.tipped || st.standAnim > 0) return;
+  st.standAnim = 1;
+  st.omega = 0;                                  // blades stop so it stays up
+  st.knob = 0; st.knobAngle = knobDetentAngle(0); // motor switches off; turn the knob to spin again
+  dustPuff(L.pivotX, L.floor - 2, 6, 12);
+  snd.click();
+}
+function pop(x, y) { spawn({ k: "dust", x, y, vx: rnd(-8, 8), vy: rnd(-14, -6), life: 0.35, max: 0.35, c: "#ffffff" }); }
+
+function tapSlot(x, y) {
+  const hp = hubPos();
+  // pointer in fan local frame (undo tilt)
+  const dx = x - hp.x, dy = y - hp.y;
+  const a = -st.tilt;
+  const lx = dx * Math.cos(a) - dy * Math.sin(a), ly = dx * Math.sin(a) + dy * Math.cos(a);
+  const r = Math.hypot(lx, ly);
+  if (r > 30) return false;
+  // slot angle: hub + i*60, measured from up, clockwise => screen angle = hub + i*60 - PI/2
+  let best = -1, bd = 1e9;
+  for (let i = 0; i < NS; i++) {
+    const sa = st.hub + i * TAU / NS - Math.PI / 2;
+    for (const rr of [L.slotR, 14, 19]) {
+      const sx = Math.cos(sa) * rr, sy = Math.sin(sa) * rr;
+      const d = Math.hypot(lx - sx, ly - sy);
+      if (d < bd) { bd = d; best = i; }
+    }
+  }
+  if (best < 0 || bd > 9) {
+    if (r < 6) return false;
+    return false;
+  }
+  const cur = slots[best];
+  if (selected === 6) slots[best] = null;
+  else if (cur === selected) slots[best] = null;
+  else slots[best] = selected;
+  const sa = st.hub + best * TAU / NS - Math.PI / 2;
+  pop(hp.x + Math.cos(sa) * 12, hp.y + Math.sin(sa) * 12);
+  snd.click();
+  recompute();
+  return true;
+}
+
+function applyPreset(n) {
+  const type = selected === 6 ? 0 : selected;
+  for (let i = 0; i < NS; i++) slots[i] = null;
+  const map = { 1: [0], 2: [0, 3], 3: [0, 2, 4], 4: [0, 1, 3, 4], 6: [0, 1, 2, 3, 4, 5] };
+  for (const i of map[n]) slots[i] = type;
+  snd.click();
+  recompute();
+}
+
+function setKnob(v) {
+  v = clamp(Math.round(v), 0, 5);
+  if (v !== st.knob) { st.knob = v; snd.click(); }
+  st.knobAngle = knobDetentAngle(st.knob);
+}
+st.knobAngle = knobDetentAngle(0);
+
+// ---------------------------------------------------------------- input
+function toLogical(e) {
+  const rect = cv.getBoundingClientRect();
+  return { x: (e.clientX - rect.left) / rect.width * W, y: (e.clientY - rect.top) / rect.height * H };
+}
+function inBox(p, b) { return p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h; }
+function fanLocal(p) {
+  const hp = hubPos();
+  const dx = p.x - hp.x, dy = p.y - hp.y;
+  const a = -st.tilt;
+  return { x: dx * Math.cos(a) - dy * Math.sin(a), y: dx * Math.sin(a) + dy * Math.cos(a), hp };
+}
+
+cv.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  if (pointer) return;
+  try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+  const p = toLogical(e);
+  const now = performance.now();
+  if (inBox(p, { x: L.spk.x - 3, y: L.spk.y - 3, w: L.spk.w + 6, h: L.spk.h + 6 })) { snd.toggle(); pointer = { id: e.pointerId, kind: "none" }; return; }
+  if (st.tipped && st.standAnim <= 0 && inBox(p, { x: L.stand.x - 3, y: L.stand.y - 3, w: L.stand.w + 6, h: L.stand.h + 6 })) { standUp(); pointer = { id: e.pointerId, kind: "none" }; return; }
+  for (const b of L.tray) if (inBox(p, b)) { selected = b.i; snd.click(); pointer = { id: e.pointerId, kind: "none" }; return; }
+  for (const b of L.presets) if (inBox(p, b)) { applyPreset(b.n); pointer = { id: e.pointerId, kind: "none" }; return; }
+  const k = L.knob;
+  if (Math.hypot(p.x - k.cx, p.y - k.cy) <= k.r + 4) {
+    pointer = { id: e.pointerId, kind: "knob", x0: p.x, y0: p.y, moved: false, lastA: (Math.hypot(p.x - k.cx, p.y - k.cy) > k.r * 0.45) ? Math.atan2(p.x - k.cx, -(p.y - k.cy)) : null, acc: 0, startKnob: st.knob };
+    return;
+  }
+  // fan area
+  const fl = fanLocal(p);
+  const r = Math.hypot(fl.x, fl.y);
+  if (st.tipped && st.standAnim <= 0) {
+    // tap fallen fan to stand up if near fan body
+    const bx = p.x - L.pivotX, by = p.y - L.pivotY;
+    if (Math.hypot(bx, by) < L.hubUp + 30 && p.y < L.ctlTop) { standUp(); pointer = { id: e.pointerId, kind: "none" }; return; }
+  }
+  if (r <= 31 && p.y < L.ctlTop) {
+    pointer = { id: e.pointerId, kind: "fan", mode: "pending", x0: p.x, y0: p.y, t0: now, lastA: Math.atan2(fl.y, fl.x), samples: [], lastMove: now, startOmega: st.omega };
+    const pref = pointer;
+    pref.holdTimer = setTimeout(() => { if (pointer === pref && pref.mode === "pending") pref.mode = "hold"; }, 220);
+    return;
+  }
+  pointer = { id: e.pointerId, kind: "none" };
+});
+
+cv.addEventListener("pointermove", (e) => {
+  if (!pointer || pointer.id !== e.pointerId) return;
+  const p = toLogical(e);
+  const now = performance.now();
+  if (pointer.kind === "fan") {
+    const fl = fanLocal(p);
+    const a = Math.atan2(fl.y, fl.x);
+    const dist = Math.hypot(p.x - pointer.x0, p.y - pointer.y0);
+    if (pointer.mode === "pending" && dist > 3.5) {
+      pointer.mode = "drag";
+      pointer.lastA = a;
+    }
+    if (pointer.mode === "pending" && now - pointer.t0 > 220) {
+      pointer.mode = "hold";      // holding finger on blades brakes them
+    }
+    if (pointer.mode === "hold" && dist > 3.5) { pointer.mode = "drag"; pointer.lastA = a; }
+    if (pointer.mode === "drag") {
+      let d = a - pointer.lastA;
+      while (d > Math.PI) d -= TAU;
+      while (d < -Math.PI) d += TAU;
+      pointer.lastA = a;
+      if (Math.hypot(fl.x, fl.y) > 3) {
+        st.hub += d;
+        pointer.samples.push({ t: now, d });
+        while (pointer.samples.length && now - pointer.samples[0].t > 120) pointer.samples.shift();
+        pointer.lastMove = now;
+      }
+    }
+  } else if (pointer.kind === "knob") {
+    const k = L.knob;
+    const STEP = 54 * Math.PI / 180;
+    const dist = Math.hypot(p.x - pointer.x0, p.y - pointer.y0);
+    if (dist > 3) pointer.moved = true;
+    if (pointer.moved) {
+      const rr = Math.hypot(p.x - k.cx, p.y - k.cy);
+      // circular turning only counts while the finger is out on the dial (near the center, angles jump around)
+      if (rr > k.r * 0.45) {
+        const a = Math.atan2(p.x - k.cx, -(p.y - k.cy));
+        if (pointer.lastA !== null) {
+          let d = a - pointer.lastA;
+          while (d > Math.PI) d -= TAU;
+          while (d < -Math.PI) d += TAU;
+          pointer.acc += d;
+        }
+        pointer.lastA = a;
+      } else pointer.lastA = null;
+      const vert = (pointer.y0 - p.y) / 9;          // drag up = faster, ~9 logical px per detent
+      const steps = pointer.acc / STEP + vert;
+      const target = clamp(Math.round(pointer.startKnob + steps), 0, 5);
+      if (target !== st.knob) { st.knob = target; snd.click(); }
+      st.knobAngle = clamp(knobDetentAngle(pointer.startKnob) + steps * STEP, knobDetentAngle(0) - 0.1, knobDetentAngle(5) + 0.1);
+    }
+  }
+});
+
+function endPointer(e) {
+  if (!pointer || pointer.id !== e.pointerId) return;
+  const p = toLogical(e);
+  const now = performance.now();
+  if (pointer.kind === "fan") {
+    if (pointer.mode === "drag") {
+      let sum = 0, t0 = null, t1 = null;
+      for (const s of pointer.samples) { if (now - s.t < 140) { sum += s.d; if (t0 === null) t0 = s.t; t1 = s.t; } }
+      if (now - pointer.lastMove > 90 || t0 === null) st.omega = 0;     // stopped before release: no fling
+      else {
+        const span = Math.max(0.03, (t1 - t0) / 1000 + 0.016);
+        st.omega = clamp(sum / span, -36, 36);
+      }
+    } else if (pointer.mode === "pending" && now - pointer.t0 > 220) {
+      pointer.mode = "hold";
+    } else if (pointer.mode === "pending") {
+      tapSlot(pointer.x0, pointer.y0);
+    }
+    // hold release: keep braked omega
+  } else if (pointer.kind === "knob") {
+    if (!pointer.moved) setKnob(st.knob >= 5 ? 0 : st.knob + 1);
+    else st.knobAngle = knobDetentAngle(st.knob);
+  }
+  pointer = null;
+}
+cv.addEventListener("pointerup", endPointer);
+cv.addEventListener("pointercancel", (e) => { if (pointer && pointer.id === e.pointerId) { if (pointer.kind === "knob") st.knobAngle = knobDetentAngle(st.knob); pointer = null; } });
+cv.addEventListener("contextmenu", (e) => e.preventDefault());
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+
+// ---------------------------------------------------------------- loop
+let last = performance.now();
+function frame(now) {
+  let dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  const sub = 4, h = dt / sub;
+  for (let i = 0; i < sub; i++) step(h);
+  render();
+  requestAnimationFrame(frame);
+}
+resize();
+recompute();
+requestAnimationFrame(frame);
+
+window.__fan = { st, slots, get selected() { return selected; }, L, setKnob, applyPreset, standUp, BLADES };
+
+// ---------------------------------------------------------------- pin guide
+const isAndroid = /Android/i.test(navigator.userAgent);
+const isInstalled = window.matchMedia("(display-mode: fullscreen)").matches || window.matchMedia("(display-mode: standalone)").matches;
+const pinBackdrop = document.getElementById("pin-backdrop");
+const hideKey = "fan_lab_hide_pin_tip";
+if (isAndroid && isInstalled && !localStorage.getItem(hideKey)) {
+  pinBackdrop.classList.add("open");
+}
+document.getElementById("pin-ok").addEventListener("click", () => pinBackdrop.classList.remove("open"));
+document.getElementById("pin-hide").addEventListener("click", () => {
+  localStorage.setItem(hideKey, "1");
+  pinBackdrop.classList.remove("open");
+});
+})();
+</script>
+</body>
+</html>
