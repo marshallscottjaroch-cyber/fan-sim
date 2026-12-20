@@ -285,18 +285,41 @@ function sprite(id, scale) {
 const NS = 6;                         // hub slots
 const SOCK_R = 10;                    // attachment socket radius from hub center
 let snapFx = null;                    // pop animation after a blade snaps in
-const slots = [null, null, null, null, null, null];   // blade ids: "classic"..., "custom", or null
 let selected = "classic";             // tray selection: blade id or "erase"
+// scene-wide state
 const st = {
-  hub: -Math.PI / 2, omega: 0,
-  knob: 0, knobAngle: 0,
-  tilt: 0, tiltVel: 0, tipped: false, tipDir: 1, settled: false, fallSide: 0,
-  I: 10, comX: 0, comY: 0, comMag: 0, comAng: 0, mass: 0, airSum: 0, dragSum: 0,
-  airflow: 0, gust: 0, wobble: 0, shake: 0,
-  standAnim: 0, dustTimer: 0, knockPhase: 0, time: 0,
+  power: false, switchAnim: 0,
+  gust: 0, time: 0,
   ribbonPhase: 0, pinAngle: 0, pinOmega: 0
 };
-const SPEED = [0, 4.5, 8, 11.5, 15, 19];      // rad/s target per knob detent
+// fan types: speed = motor target (rad/s), air = airflow multiplier, neck = neck length factor,
+// ku/kr = imbalance / restoring multipliers, tip = tip-over angle (deg), mass = body inertia factor
+const FAN_TYPES = {
+  desk:     { speed: 15, air: 1.0,  neck: 1.0,  ku: 1.0,  kr: 1.0,  tip: 26, mass: 1.0 },
+  box:      { speed: 13, air: 1.35, neck: 0.0,  ku: 0.4,  kr: 2.2,  tip: 36, mass: 1.6 },
+  pedestal: { speed: 15, air: 1.1,  neck: 1.85, ku: 1.35, kr: 0.55, tip: 17, mass: 0.9 },
+  ceiling:  { speed: 13, air: 1.1,  neck: 0.0,  ku: 0.8,  kr: 1.0,  tip: 90, mass: 1.0 },
+  turbo:    { speed: 27, air: 1.75, neck: 0.5,  ku: 1.0,  kr: 1.5,  tip: 28, mass: 1.3 }
+};
+const FAN_ORDER = ["desk", "box", "pedestal", "ceiling", "turbo"];
+const MAX_FANS = 4;
+const fans = [];
+let activeFan = null;                 // last fan touched (presets apply here)
+let nextFanId = 1;
+function makeFan(type) {
+  const f = {
+    id: nextFanId++, type, T: FAN_TYPES[type],
+    slots: [null, null, null, null, null, null],
+    hub: -Math.PI / 2, omega: 0,
+    tilt: 0, tiltVel: 0, tipped: false, tipDir: 1, settled: false, fallSide: 0,
+    I: 10, comX: 0, comY: 0, comMag: 0, comAng: 0, mass: 0, airSum: 0, dragSum: 0,
+    airflow: 0, wobble: 0, shake: 0, sway: 0, swayVel: 0,
+    standAnim: 0, knockPhase: 0, spawnT: st.time, removeT: 0,
+    x: W * 0.5, y: 200, s: 1, neckLen: 26, hubUp: 40
+  };
+  f.slots[0] = "classic"; f.slots[2] = "classic"; f.slots[4] = "classic";
+  return f;
+}
 const I_HUB = 10, I_BODY = 25;
 const R_BODY = 24;
 const BASE_HALF = 12;
@@ -305,61 +328,123 @@ const FALLEN = 85 * Math.PI / 180;
 const KU = 0.03;    // centrifugal imbalance -> rocking acceleration gain
 const KR = 40;      // gravity restoring strength while the base holds
 
-// default: balanced 3 classic blades
-slots[0] = "classic"; slots[2] = "classic"; slots[4] = "classic";
-
-function recompute() {
-  let I = I_HUB, cx = 0, cy = 0, m = 0, air = 0, dr = 0;
+function recompute(f) {
+  let I = I_HUB * f.T.mass, cx = 0, cy = 0, m = 0, air = 0, dr = 0;
   for (let i = 0; i < NS; i++) {
-    if (slots[i] === null) continue;
-    const b = bladeProps(slots[i]);
+    if (f.slots[i] === null) continue;
+    const b = bladeProps(f.slots[i]);
     const a = i * TAU / NS;                  // slot angle in hub frame, 0 = up, clockwise
     I += b.mass * b.r * b.r;
     cx += b.mass * b.r * Math.sin(a);
     cy += -b.mass * b.r * Math.cos(a);
     m += b.mass; air += b.air; dr += b.drag;
   }
-  st.I = I; st.comX = cx; st.comY = cy; st.comMag = Math.hypot(cx, cy);
-  st.comAng = Math.atan2(cy, cx);
-  st.mass = m; st.airSum = air; st.dragSum = dr;
+  f.I = I; f.comX = cx; f.comY = cy; f.comMag = Math.hypot(cx, cy);
+  f.comAng = Math.atan2(cy, cx);
+  f.mass = m; f.airSum = air; f.dragSum = dr;
 }
+function recomputeAll() { for (const f of fans) recompute(f); }
 
 // ---------------------------------------------------------------- layout
 const L = {};
 function layout() {
-  const ctlH = clamp(Math.round(H * 0.25), 60, 80);
+  const ctlH = clamp(Math.round(H * 0.33), 104, 126);
   L.ctlTop = H - ctlH;
   L.benchTop = L.ctlTop - 20;
   L.floor = L.benchTop;                       // top surface of workbench
-  L.basin = { x: 3, y: L.benchTop - 9, w: 44, h: 10 };
   L.shelfY = Math.max(14, Math.round(L.benchTop * 0.10));
   L.baseY = L.floor;                          // bottom of fan base
-  L.pivotX = Math.round(W * 0.5);
-  L.pivotY = L.baseY;
   L.neckLen = Math.round(clamp(L.benchTop * 0.13, 22, 34));
-  L.hubUp = 7 + L.neckLen + 7;                // hub height above base bottom when upright
+  L.hubUp = 7 + L.neckLen + 7;                // desk hub height above base bottom when upright
   L.hubR = 20;                                // blade-touch radius
   L.slotR = 8.5;
-  // wind indicator
-  L.windX = Math.round(W * 0.83);
   // speaker
   L.spk = { x: W - 17, y: 5, w: 13, h: 13 };
   // stand-up button
   L.stand = { x: 4, y: 5, w: 18, h: 18 };
-  // controls
-  const top = L.ctlTop;
-  L.tray = [];
+  // controls: fan selector row, two roomy blade rows, presets + big ON/OFF switch
+  const top = L.ctlTop, gap = 3;
+  const fanH = Math.round(ctlH * 0.20);
+  L.fanBar = [];
+  {
+    const n = FAN_ORDER.length, bw = Math.floor((W - gap * (n + 1)) / n);
+    for (let i = 0; i < n; i++) L.fanBar.push({ x: gap + i * (bw + gap), y: top + gap, w: bw, h: fanH, type: FAN_ORDER[i] });
+  }
   const ids = BLADES.map(b => b.id).concat(custom ? ["custom"] : []).concat(["doodle", "erase"]);
-  const n = ids.length, gap = 2, bw = Math.floor((W - gap * (n + 1)) / n);
-  const trayH = Math.round(ctlH * 0.46);
-  for (let i = 0; i < n; i++) L.tray.push({ x: gap + i * (bw + gap), y: top + 3, w: bw, h: trayH, id: ids[i] });
-  const row2Y = top + 3 + trayH + 3;
-  const row2H = ctlH - (row2Y - top) - 3;
-  L.knob = { cx: W - 4 - Math.round(row2H / 2) - 1, cy: row2Y + Math.round(row2H / 2), r: Math.round(row2H / 2) };
-  const left = 3, right = L.knob.cx - L.knob.r - 5;
+  const cols = Math.ceil(ids.length / 2);
+  const bladeTop = top + gap + fanH + gap;
+  const bottomH = Math.max(30, Math.round(ctlH * 0.30));
+  const bottomY = H - gap - bottomH;
+  const bladeH = Math.floor((bottomY - gap - bladeTop - 2) / 2);
+  const bw = Math.floor((W - gap * (cols + 1)) / cols);
+  L.tray = [];
+  ids.forEach((id, i) => {
+    const r = Math.floor(i / cols), c = i % cols;
+    const inRow = r === 0 ? cols : ids.length - cols;
+    const rowW = inRow * bw + (inRow - 1) * gap;
+    const x0 = Math.round((W - rowW) / 2);
+    L.tray.push({ x: x0 + c * (bw + gap), y: bladeTop + r * (bladeH + 2), w: bw, h: bladeH, id });
+  });
+  // big ON/OFF switch on the right of the bottom row
+  const swW = Math.round(W * 0.30);
+  L.sw = { x: W - gap - swW, y: bottomY, w: swW, h: bottomH };
   const presets = [1, 2, 3, 4, 6];
-  const pg = 2, pw = Math.floor((right - left - pg * (presets.length - 1)) / presets.length);
-  L.presets = presets.map((p, i) => ({ x: left + i * (pw + pg), y: row2Y, w: pw, h: row2H, n: p }));
+  const pg = 2, left = gap, right = L.sw.x - 5;
+  const pw = Math.floor((right - left - pg * (presets.length - 1)) / presets.length);
+  L.presets = presets.map((p, i) => ({ x: left + i * (pw + pg), y: bottomY, w: pw, h: bottomH, n: p }));
+  L.basin = { x: 3, y: L.benchTop - 9, w: 44, h: 10 };
+  layoutFans();
+}
+
+// place the active fans: 1 fan big and centered, more fans share the bench (ceiling fan hangs from the shelf)
+function layoutFans() {
+  const live = fans.filter(f => !f.removeT);
+  const ceil = live.filter(f => f.type === "ceiling");
+  const bench = live.filter(f => f.type !== "ceiling");
+  const n = live.length;
+  const sB = n <= 1 ? 1 : n === 2 ? 0.8 : n === 3 ? 0.66 : 0.58;
+  for (const f of live) {
+    f.neckLen = Math.round(L.neckLen * f.T.neck);
+    if (f.type === "box") f.hubUp = 27;
+    else if (f.type === "turbo") f.hubUp = 7 + f.neckLen + 6;
+    else if (f.type === "pedestal") f.hubUp = 6 + f.neckLen + 7;
+    else f.hubUp = 7 + f.neckLen + 7;
+    f.y = L.floor;
+  }
+  const m = bench.length;
+  if (m) {
+    // horizontal half-extent of each fan type (local px), used to keep fans apart and clear of the basin
+    const ext = f => f.type === "box" ? 28 : 31;
+    const basinRight = L.basin.x + L.basin.w + 2;
+    let sc = m === 1 && !ceil.length ? 1 : m + ceil.length === 2 ? 0.78 : m + ceil.length === 3 ? 0.66 : 0.56;
+    // shrink until everything fits between the basin and the right edge
+    for (let it = 0; it < 20; it++) {
+      const need = bench.reduce((a, f) => a + 2 * ext(f) * sc, 0) + (m - 1) * 2;
+      if (need <= W - 3 - basinRight || sc <= 0.4) break;
+      sc -= 0.02;
+    }
+    let cursor = basinRight;
+    if (m === 1 && !ceil.length) {
+      bench[0].x = Math.round(W * 0.5); bench[0].s = 1;
+    } else {
+      const widths = bench.map(f => 2 * ext(f) * sc);
+      const total = widths.reduce((a, b) => a + b, 0);
+      const gap = Math.max(2, (W - 3 - basinRight - total) / (m + 1));
+      bench.forEach((f, i) => {
+        f.x = Math.round(cursor + gap + widths[i] / 2);
+        cursor += gap + widths[i];
+        f.s = sc;
+      });
+    }
+  }
+  for (const f of ceil) {
+    f.s = n <= 1 ? 1 : n === 2 ? 0.85 : 0.72;
+    f.x = Math.round(n <= 1 ? W * 0.5 : W * 0.50);
+    f.rod = Math.round(n <= 1 ? 34 : 16);
+    f.hubUp = -(f.rod + 8);                   // hub hangs below the mount
+    f.y = L.shelfY + 12;                      // mount point under the shelf
+  }
+  if (!activeFan || !live.includes(activeFan)) activeFan = live[0] || null;
 }
 function resize() {
   const vw = window.innerWidth, vh = window.innerHeight;
@@ -392,131 +477,176 @@ function dustPuff(x, y, n, spread) {
 }
 
 // hub world position & orientation
-function hubPos() {
-  const a = st.tilt;
-  const up = L.hubUp;
-  return { x: L.pivotX + Math.sin(a) * up, y: L.pivotY - Math.cos(a) * up - tiltLift() };
+function hubPos(f) {
+  f = f || activeFan || fans[0];
+  if (!f) return { x: W / 2, y: L.floor - L.hubUp };
+  if (f.type === "ceiling") {
+    const d = -f.hubUp;                         // distance below mount
+    const a = f.sway;
+    return { x: f.x + Math.sin(a) * d, y: f.y + Math.cos(a) * d };
+  }
+  const a = f.tilt;
+  const up = f.hubUp;
+  return { x: f.x + Math.sin(a) * up * f.s, y: f.y - Math.cos(a) * up * f.s - tiltLift(f) * f.s };
 }
+function fanAngle(f) { return f.type === "ceiling" ? f.sway : f.tilt; }
 
 // ---------------------------------------------------------------- physics
 let pointer = null;       // active pointer state
-function step(dt) {
-  st.time += dt;
-  recompute();
-  const dragging = pointer && pointer.kind === "fan" && pointer.mode === "drag";
+function stepFan(f, dt) {
+  recompute(f);
+  const T = f.T;
+  const dragging = pointer && pointer.kind === "fan" && pointer.fan === f && pointer.mode === "drag";
+  const holding = pointer && pointer.kind === "fan" && pointer.fan === f && pointer.mode === "hold";
+  const ceiling = f.type === "ceiling";
 
   // --- rotation
   if (dragging) {
     // angle follows finger (set in pointermove); omega estimated there
-  } else if (pointer && pointer.kind === "fan" && pointer.mode === "hold") {
-    st.omega *= Math.pow(0.002, dt);          // finger brakes spinning blades
+  } else if (holding) {
+    f.omega *= Math.pow(0.002, dt);          // finger brakes spinning blades
   } else {
     let torque = 0;
-    const motorOn = st.knob > 0 && !st.tipped && st.standAnim <= 0;
+    const motorOn = st.power && !f.tipped && f.standAnim <= 0;
     if (motorOn) {
-      const target = SPEED[st.knob];
-      torque = clamp(300 * (target - st.omega), -2500, 2500);
+      const target = T.speed;
+      torque = clamp(300 * (target - f.omega), -2500, 2500) * (f.type === "turbo" ? 1.6 : 1);
     }
-    const drag = (0.6 + 0.35 * st.dragSum) * st.omega * Math.abs(st.omega);
-    let fric = st.omega ? 6 * Math.sign(st.omega) : 0;
-    if (st.tipped && st.omega) fric += 60 * Math.sign(st.omega);       // scraping on the bench
-    const newOmega = st.omega + (torque - drag - fric) / st.I * dt;
-    if (!motorOn && st.omega !== 0 && Math.sign(newOmega) !== Math.sign(st.omega)) st.omega = 0;
-    else st.omega = newOmega;
-    if (!motorOn && Math.abs(st.omega) < 0.05) st.omega = 0;
+    const drag = (0.6 + 0.35 * f.dragSum) * f.omega * Math.abs(f.omega);
+    let fric = f.omega ? 6 * Math.sign(f.omega) : 0;
+    if (f.tipped && f.omega) fric += 60 * Math.sign(f.omega);       // scraping on the bench
+    const newOmega = f.omega + (torque - drag - fric) / f.I * dt;
+    if (!motorOn && f.omega !== 0 && Math.sign(newOmega) !== Math.sign(f.omega)) f.omega = 0;
+    else f.omega = newOmega;
+    if (!motorOn && Math.abs(f.omega) < 0.05) f.omega = 0;
   }
-  st.omega = clamp(st.omega, -40, 40);
-  st.hub += st.omega * dt;
+  f.omega = clamp(f.omega, -45, 45);
+  f.hub += f.omega * dt;
 
-  // --- imbalance & tilt
-  const phase = st.hub + st.comAng;          // world direction of COM offset (comAng measured from +x)
-  // comAng is atan2(cy, cx) with hub frame angles; hub rotation adds st.hub - (-PI/2)
-  const comWorld = st.hub + Math.PI / 2 + st.comAng;
-  const Fc = st.comMag * st.omega * st.omega;          // centrifugal magnitude
+  // --- imbalance
+  const comWorld = f.hub + Math.PI / 2 + f.comAng;
+  const Fc = f.comMag * f.omega * f.omega;          // centrifugal magnitude
   const Fx = Fc * Math.cos(comWorld);                  // horizontal component
-  st.wobble = Fc / 900;                                // normalized ~0..1+
+  f.wobble = Fc / 900 * T.ku;
 
-  if (st.standAnim > 0) {
-    st.standAnim -= dt * 2.2;
-    const t = 1 - Math.max(0, st.standAnim);
-    st.tilt = st.fallSide * FALLEN * (1 - t) * (1 - t);
-    st.tiltVel = 0;
-    if (st.standAnim <= 0) { st.tilt = 0; st.tipped = false; st.settled = false; st.fallSide = 0; }
-  } else if (!st.tipped) {
-      let acc = KU * Fx - KR * Math.sin(st.tilt) - 6.0 * st.tiltVel;   // imbalance rock + gravity restoring + damping
-    st.tiltVel += acc * dt;
-    st.tilt += st.tiltVel * dt;
-    if (Math.abs(st.tilt) > TIP_AT) {
-      st.tipped = true;
-      st.tipDir = Math.sign(st.tilt) || 1;
-      st.fallSide = st.tipDir;
+  if (ceiling) {
+    // hanging fan: imbalance makes it swing on its rod, never tip
+    const acc = -22 * Math.sin(f.sway) - 1.6 * f.swayVel + 0.012 * Fx * T.ku;
+    f.swayVel += acc * dt;
+    f.sway = clamp(f.sway + f.swayVel * dt, -0.6, 0.6);
+  } else if (f.standAnim > 0) {
+    f.standAnim -= dt * 2.2;
+    const t = 1 - Math.max(0, f.standAnim);
+    f.tilt = f.fallSide * FALLEN * (1 - t) * (1 - t);
+    f.tiltVel = 0;
+    if (f.standAnim <= 0) { f.tilt = 0; f.tipped = false; f.settled = false; f.fallSide = 0; }
+  } else if (!f.tipped) {
+    const tipAt = T.tip * Math.PI / 180;
+    let acc = KU * T.ku * Fx - KR * T.kr * Math.sin(f.tilt) - 6.0 * f.tiltVel;   // imbalance rock + gravity restoring + damping
+    f.tiltVel += acc * dt;
+    f.tilt += f.tiltVel * dt;
+    if (Math.abs(f.tilt) > tipAt) {
+      f.tipped = true;
+      f.tipDir = Math.sign(f.tilt) || 1;
+      f.fallSide = f.tipDir;
     }
-    if (Math.abs(st.tilt) < 0.002 && Math.abs(st.tiltVel) < 0.01 && Fc < 1) { st.tilt = 0; st.tiltVel = 0; }
+    if (Math.abs(f.tilt) < 0.002 && Math.abs(f.tiltVel) < 0.01 && Fc < 1) { f.tilt = 0; f.tiltVel = 0; }
   } else {
     // tipped: gravity pulls it over toward ±85°
-    const target = st.tipDir * FALLEN;
-    let acc = st.tipDir * 38 * Math.cos(Math.abs(st.tilt)) * 1.2;
-    acc += -3.0 * st.tiltVel;
-    // small rocking from imbalance while falling
+    const target = f.tipDir * FALLEN;
+    let acc = f.tipDir * 38 * Math.cos(Math.abs(f.tilt)) * 1.2;
+    acc += -3.0 * f.tiltVel;
     acc += 0.004 * KU * Fx;
-    st.tiltVel += acc * dt;
-    st.tilt += st.tiltVel * dt;
-    if (Math.abs(st.tilt) >= FALLEN) {
-      st.tilt = target;
-      if (Math.abs(st.tiltVel) > 0.6) {
-        if (!st.settled || Math.abs(st.tiltVel) > 1.2) { dustPuff(L.pivotX + st.tipDir * (L.hubUp + 6), L.floor - 3, 14, 26); snd.thud(Math.min(1, Math.abs(st.tiltVel) / 4)); }
-        st.tiltVel = -st.tiltVel * 0.28;
-      } else { st.tiltVel = 0; st.settled = true; }
+    f.tiltVel += acc * dt;
+    f.tilt += f.tiltVel * dt;
+    if (Math.abs(f.tilt) >= FALLEN) {
+      f.tilt = target;
+      if (Math.abs(f.tiltVel) > 0.6) {
+        if (!f.settled || Math.abs(f.tiltVel) > 1.2) { dustPuff(f.x + f.tipDir * (f.hubUp * f.s + 6), L.floor - 3, 14, 26); snd.thud(Math.min(1, Math.abs(f.tiltVel) / 4)); }
+        f.tiltVel = -f.tiltVel * 0.28;
+      } else { f.tiltVel = 0; f.settled = true; }
     }
-    // if somehow pushed back upright (not expected), recover
-    if (Math.abs(st.tilt) < TIP_AT * 0.6 && Math.sign(st.tiltVel) !== st.tipDir) { st.tipped = false; }
+    if (Math.abs(f.tilt) < T.tip * Math.PI / 180 * 0.6 && Math.sign(f.tiltVel) !== f.tipDir) { f.tipped = false; }
   }
 
   // rattle shake
-  const shakeAmt = st.tipped ? 0 : clamp((st.wobble - 0.25) * 2.2, 0, 2.2);
-  st.shake = lerp(st.shake, shakeAmt, 0.2);
-  // rhythmic knock
-  if (!st.tipped && st.shake > 0.15) {
+  const shakeAmt = f.tipped ? 0 : clamp((f.wobble - 0.25) * 2.2, 0, 2.2);
+  f.shake = lerp(f.shake, shakeAmt, 0.2);
+  if (!f.tipped && f.shake > 0.15) {
     const k = Math.sin(comWorld);
-    if (st.knockPhase <= 0 && k > 0) { snd.knock(clamp(st.shake, 0.1, 1)); st.knockPhase = 1; }
-    if (k < 0) st.knockPhase = 0;
+    if (f.knockPhase <= 0 && k > 0) { snd.knock(clamp(f.shake, 0.1, 1)); f.knockPhase = 1; }
+    if (k < 0) f.knockPhase = 0;
   }
 
   // --- airflow
-  let flow = Math.abs(st.omega) * st.airSum / 3;       // normalized-ish
-  flow = flow / 19;                                    // ~1 at speed 5 with 3 classic
-  if (st.tipped) flow *= 0.25;
-  flow *= Math.max(0, Math.cos(st.tilt));
-  st.airflow = flow;
-  st.gust = lerp(st.gust, flow, 1 - Math.pow(0.02, dt));
+  let flow = Math.abs(f.omega) * f.airSum / 3;
+  flow = flow / 19 * T.air;
+  if (f.tipped) flow *= 0.25;
+  if (!ceiling) flow *= Math.max(0, Math.cos(f.tilt));
+  f.airflow = flow;
 
-  // wind particles
-  const hp = hubPos();
-  const rate = clamp(st.gust * 40, 0, 60);
+  // wind particles from this fan
+  const hp = hubPos(f);
+  const rate = clamp(flow * 34, 0, 50);
   if (Math.random() < rate * dt) {
-    const a = st.tilt;
-    const dirx = Math.cos(a), diry = Math.sin(a);      // fan blows to the right, tilted with body
-    const off = rnd(-14, 14);
-    const sx = hp.x + dirx * 22 - diry * off, sy = hp.y + diry * 22 + dirx * off;
-    const sp = 30 + st.gust * 70;
+    let dirx, diry, sx, sy;
+    const off = rnd(-14, 14) * f.s * (f.type === "box" ? 1.6 : 1);
+    if (ceiling) {
+      dirx = Math.sin(f.sway) * 0.3; diry = 1;
+      sx = hp.x + off * 1.3; sy = hp.y + 8 * f.s;
+    } else {
+      const a = f.tilt;
+      dirx = Math.cos(a); diry = Math.sin(a);      // fan blows to the right, tilted with body
+      sx = hp.x + (dirx * 22 - diry * off) * f.s; sy = hp.y + (diry * 22 + dirx * off) * f.s;
+    }
+    const sp = (30 + flow * 70) * (f.type === "turbo" ? 1.25 : 1);
     if (Math.random() < 0.3) spawn({ k: "leaf", x: sx, y: sy, vx: dirx * sp * 0.7, vy: diry * sp * 0.7, life: rnd(1.2, 2), max: 2, ph: rnd(0, TAU), c: ["#d8a24a", "#b8703a", "#8fbf5a"][Math.floor(rnd(0, 3))] });
-    else spawn({ k: "streak", x: sx, y: sy, vx: dirx * sp, vy: diry * sp + rnd(-4, 4), life: rnd(0.6, 1.2), max: 1.2, len: rnd(3, 7), c: Math.random() < 0.5 ? COL.wind : COL.wind2 });
+    else spawn({ k: "streak", x: sx, y: sy, vx: dirx * sp, vy: diry * sp + (ceiling ? 0 : rnd(-4, 4)), life: rnd(0.6, 1.2), max: 1.2, len: rnd(3, 7), c: Math.random() < 0.5 ? COL.wind : COL.wind2 });
   }
-  // tipped fan blows upward-ish dust along bench
+}
+
+function step(dt) {
+  st.time += dt;
+  // remove fans whose pop-out animation finished
+  for (let i = fans.length - 1; i >= 0; i--) if (fans[i].removeT && st.time - fans[i].removeT > 0.25) { fans.splice(i, 1); layoutFans(); }
+  st.switchAnim = lerp(st.switchAnim, st.power ? 1 : 0, 1 - Math.pow(0.0001, dt));
+
+  let total = 0, maxSpin = 0, anyMotor = false;
+  for (const f of fans) {
+    if (f.removeT) continue;
+    stepFan(f, dt);
+    total += f.airflow;
+    maxSpin = Math.max(maxSpin, Math.abs(f.omega) / 19);
+    if (st.power && !f.tipped) anyMotor = true;
+  }
+  // gusts from all fans combine (slightly softened so 4 fans stay readable)
+  const combined = total <= 1 ? total : 1 + (total - 1) * 0.8;
+  st.gust = lerp(st.gust, combined, 1 - Math.pow(0.02, dt));
+  st.maxSpin = maxSpin; st.anyMotor = anyMotor;
+
   for (let i = parts.length - 1; i >= 0; i--) {
     const p = parts[i];
     p.life -= dt;
-    if (p.k === "dust") { p.vy += 30 * dt; p.vx *= Math.pow(0.3, dt); }
+    if (p.k === "dust" || p.k === "drop") { p.vy += (p.k === "drop" ? 70 : 30) * dt; p.vx *= Math.pow(0.3, dt); }
     if (p.k === "leaf") { p.ph += dt * 8; p.vy += Math.sin(p.ph) * 30 * dt + 6 * dt; p.vx += st.gust * 10 * dt; }
     p.x += p.vx * dt; p.y += p.vy * dt;
     if (p.k === "dust" && p.y > L.floor - 1) { p.y = L.floor - 1; p.vy = 0; p.vx *= 0.8; }
-    if (p.life <= 0 || p.x > W + 10 || p.x < -10) parts.splice(i, 1);
+    if (p.k === "drop" && p.y > L.benchTop - 8) { p.life = 0; }
+    if (p.life <= 0 || p.x > W + 10 || p.x < -10 || p.y > H + 10) parts.splice(i, 1);
   }
 
-  // ribbon & pinwheel
+  // ribbon & pinwheel & shelf gear
   st.ribbonPhase += dt * (3 + st.gust * 14);
-  st.pinOmega = lerp(st.pinOmega, st.gust * 16, 1 - Math.pow(0.05, dt));
+  if (props.ribbonWhip > 0) props.ribbonWhip = Math.max(0, props.ribbonWhip - dt * 1.4);
+  const pinTarget = st.gust * 16;
+  if (Math.abs(st.pinOmega) > pinTarget + 0.5 && st.pinOmega > 0) st.pinOmega -= (2.5 + st.pinOmega * 0.35) * dt;   // poke/flick spin coasts down
+  else st.pinOmega = lerp(st.pinOmega, pinTarget, 1 - Math.pow(0.05, dt));
+  if (st.pinOmega < 0) st.pinOmega = lerp(st.pinOmega, pinTarget, 1 - Math.pow(0.05, dt));
   st.pinAngle += st.pinOmega * dt;
+  const gearTarget = st.gust * 9;
+  if (props.gearOmega > gearTarget + 0.5) props.gearOmega -= (2 + props.gearOmega * 0.4) * dt;
+  else props.gearOmega = lerp(props.gearOmega, gearTarget, 1 - Math.pow(0.05, dt));
+  props.gearAngle += props.gearOmega * dt;
 
   snd.update(dt);
   updateProps(dt);
@@ -574,7 +704,8 @@ function drawWindIndicator() {
   // streamer ribbon hanging from the shelf, blown to the right by the gust
   const rx = W - 36, ry = sy + 12;
   px(rx - 2, ry - 1, 4, 2, "#d8c070");
-  const bend = clamp(g * 1.25, 0, 1.3);          // 0 = hangs straight down
+  let bend = clamp(g * 1.25, 0, 1.6);          // 0 = hangs straight down
+  if (props.ribbonWhip > 0) bend += props.ribbonDir * props.ribbonWhip * 1.6 * Math.sin(Math.min(1, props.ribbonWhip) * Math.PI * 0.5 + 0.2);
   const segs = 12, segLen = 2.2;
   let cxp = rx, cyp = ry;
   const colors = ["#ef5b5b", "#f4f4f4"];
@@ -597,7 +728,112 @@ function drawWindIndicator() {
   }
   ctx.restore();
 }
-function hubPos0Y() { return L.pivotY - L.hubUp; }
+function hubPos0Y() { return L.floor - L.hubUp; }
+
+// ---------------------------------------------------------------- pokeable background toys
+function pinPos() { return { x: W - 24, y: L.shelfY + 24 }; }
+function gearPos() { return { x: Math.round(W * 0.62), y: L.shelfY + 3 }; }
+function boatPos() { const B = L.basin; return { x: Math.round(B.x + 3 + props.boatX) + 6, y: B.y + 3 }; }
+function splash(x, y, n, spread) {
+  for (let i = 0; i < n; i++) spawn({ k: "drop", x: x + rnd(-3, 3), y, vx: rnd(-spread, spread), vy: rnd(-spread * 1.6, -spread * 0.5), life: rnd(0.4, 0.8), max: 0.8, c: i % 3 ? "#9fdcff" : "#e8f7ff" });
+}
+function pokeBoat() {
+  props.boatV += 26; props.boatPoke = 0.9;
+  const b = boatPos();
+  splash(b.x - 5, b.y + 2, 12, 22); splash(b.x + 6, b.y + 2, 6, 14);
+  props.ripples.push({ x: b.x, t: 0, vx: 10 }, { x: b.x - 4, t: 0.1, vx: -8 });
+  snd.bloop();
+}
+function pokeWater(x) {
+  props.ripples.push({ x, t: 0, vx: 0 }, { x, t: -0.15, vx: 0 });
+  splash(x, L.basin.y + 2, 6, 12);
+  props.boatV += (boatPos().x < x ? -1 : 1) * 4;
+  snd.plink();
+}
+function pokeChime() {
+  for (let i = 0; i < 3; i++) props.chimeV[i] += (i % 2 ? -1 : 1) * rnd(7, 10) + 4;
+  snd.chimes();
+}
+function pokePin(extra) {
+  st.pinOmega = Math.max(st.pinOmega, 0) + 22 + (extra || 0);
+  snd.whir();
+}
+function pokeGear(extra) {
+  props.gearOmega = Math.max(props.gearOmega, 0) + 18 + (extra || 0);
+  snd.whir();
+}
+function pokeRibbon(dir) {
+  props.ribbonWhip = 1; props.ribbonDir = dir || 1;
+  snd.whoosh();
+}
+function pokePlane() {
+  const n = props.note;
+  if (n.fly <= 0) { n.fly = 0.001; snd.whoosh(); }
+}
+function pokeBubble(b) {
+  const cols = ["#ffffff", "#bfe6ff", "#f49ac2", "#ffe08a", "#8fdc7a"];
+  for (let k = 0; k < 8; k++) { const a = k / 8 * TAU; spawn({ k: "spark", x: b.x, y: b.y, vx: Math.cos(a) * 26, vy: Math.sin(a) * 26, life: 0.4, max: 0.4, c: cols[k % cols.length] }); }
+  props.bubbles.splice(props.bubbles.indexOf(b), 1);
+  props.bubbleTimer = Math.min(props.bubbleTimer, rnd(0.6, 1.2));
+  snd.bubblePop();
+}
+// returns the toy under point p (generous toddler hit areas), or null
+function toyAt(p) {
+  if (p.y >= L.ctlTop) return null;
+  for (let i = props.bubbles.length - 1; i >= 0; i--) {
+    const b = props.bubbles[i];
+    if (b.life > 1 && Math.hypot(p.x - b.x, p.y - b.y) < 8) return { kind: "bubble", b };
+  }
+  const B = L.basin;
+  if (p.x >= B.x - 3 && p.x <= B.x + B.w + 3 && p.y >= B.y - 16 && p.y <= B.y + B.h + 3) {
+    const bp = boatPos();
+    if (Math.abs(p.x - bp.x) <= 10 && p.y >= bp.y - 15) return { kind: "boat" };
+    return { kind: "water" };
+  }
+  const pw = pinPos();
+  const rx = W - 36;
+  const dPin = Math.hypot(p.x - pw.x, p.y - pw.y);
+  const dRib = Math.hypot(p.x - rx, Math.max(0, Math.abs(p.y - (L.shelfY + 26)) - 12));
+  if (dPin < 15 && dPin <= dRib + 2) return { kind: "pin" };
+  if (p.x >= rx - 10 && p.x <= rx + 8 && p.y >= L.shelfY + 11 && p.y <= L.shelfY + 44) return { kind: "ribbon" };
+  if (dPin < 15) return { kind: "pin" };
+  if (p.x >= 2 && p.x <= 32 && p.y >= L.shelfY + 10 && p.y <= L.shelfY + 40) return { kind: "chime" };
+  const n = props.note;
+  if (n.init && Math.hypot(p.x - n.x, p.y - n.y) < 12) return { kind: "plane" };
+  const gp = gearPos();
+  if (Math.hypot(p.x - gp.x, p.y - gp.y) < 11 && p.y <= L.shelfY + 9) return { kind: "gear" };
+  return null;
+}
+function pokeToy(t, p) {
+  if (t.kind === "boat") pokeBoat();
+  else if (t.kind === "water") pokeWater(p.x);
+  else if (t.kind === "chime") pokeChime();
+  else if (t.kind === "pin") pokePin(0);
+  else if (t.kind === "gear") pokeGear(0);
+  else if (t.kind === "ribbon") pokeRibbon(p.x < W - 36 ? -1 : 1);
+  else if (t.kind === "plane") pokePlane();
+  else if (t.kind === "bubble") pokeBubble(t.b);
+}
+function drawShelfGear() {
+  const g = gearPos();
+  // little toy gear sitting on the shelf, spins in the wind or when poked/flicked
+  ctx.save(); ctx.translate(g.x, g.y); ctx.rotate(props.gearAngle);
+  for (let k = 0; k < 8; k++) { ctx.save(); ctx.rotate(k * TAU / 8); px(-1, -7, 3, 3, "#8a6a3a"); ctx.restore(); }
+  for (let y = -5; y <= 5; y++) for (let x = -5; x <= 5; x++) { const d = Math.hypot(x, y); if (d <= 5) px(x, y, 1, 1, d > 4 ? "#5c3a20" : (d < 1.5 ? "#3a3148" : ((x + y) % 4 === 0 ? "#f2c14e" : "#d8a24a"))); }
+  ctx.restore();
+}
+function drawRipples() {
+  const B = L.basin;
+  for (const rp of props.ripples) {
+    const k = clamp(rp.t / 0.9, 0, 1);
+    const r = 1 + k * 9;
+    ctx.globalAlpha = 1 - k;
+    const y = B.y + 2;
+    px(rp.x - r, y, 2, 1, "#e8f7ff"); px(rp.x + r, y, 2, 1, "#e8f7ff");
+    if (k < 0.4) px(rp.x, y - 2, 1, 2, "#e8f7ff");
+  }
+  ctx.globalAlpha = 1;
+}
 
 function drawParticles(kind) {
   for (const p of parts) {
@@ -612,6 +848,9 @@ function drawParticles(kind) {
       ctx.beginPath(); ctx.moveTo(Math.round(p.x) + 0.5, Math.round(p.y) + 0.5); ctx.lineTo(Math.round(ex) + 0.5, Math.round(ey) + 0.5); ctx.stroke();
     } else if (p.k === "leaf") {
       px(p.x, p.y, 2, 2, p.c);
+    } else if (p.k === "spark") {
+      const s = a > 0.5 ? 2 : 1;
+      px(p.x - s, p.y, s * 2 + 1, 1, p.c); px(p.x, p.y - s, 1, s * 2 + 1, p.c);
     } else {
       const s = p.life > 0.5 ? 2 : 1;
       px(p.x, p.y, s, s, p.c);
@@ -620,15 +859,16 @@ function drawParticles(kind) {
   ctx.globalAlpha = 1;
 }
 
-function tiltLift() {
+function tiltLift(f) {
   // keep the lowest part of the tilted fan resting on the bench instead of sinking into it
-  const a = st.tilt, sa = Math.sin(a), ca = Math.cos(a);
+  if (f.type === "ceiling") return 0;
+  const a = f.tilt, sa = Math.sin(a), ca = Math.cos(a);
   let low = 0;
   const pts = [[-15, 0], [15, 0], [-14, -7], [14, -7]];
-  const hy = -L.hubUp;
+  const hy = -f.hubUp;
   for (let i = 0; i < NS; i++) {
-    if (slots[i] === null) continue;
-    const b = st.hub + i * TAU / NS;          // blade direction (0 = up)
+    if (f.slots[i] === null) continue;
+    const b = f.hub + i * TAU / NS;          // blade direction (0 = up)
     for (const rr of [12, 24]) pts.push([Math.sin(b) * rr, hy - Math.cos(b) * rr]);
   }
   pts.push([0, hy + 8]);
@@ -636,73 +876,139 @@ function tiltLift() {
   return Math.max(0, low);
 }
 
-function drawFan() {
-  const jx = st.shake > 0 ? Math.round(Math.sin(st.time * 70) * st.shake) : 0;
-  ctx.save();
-  ctx.translate(L.pivotX + jx, L.pivotY - tiltLift());
-  ctx.rotate(st.tilt);
+function fanPopScale(f) {
+  let k = 1;
+  const age = st.time - f.spawnT;
+  if (age < 0.3) { const t = age / 0.3; k = 0.3 + 0.7 * (1 - Math.pow(1 - t, 3)) + Math.sin(t * Math.PI) * 0.15; }
+  if (f.removeT) { const t = clamp((st.time - f.removeT) / 0.25, 0, 1); k *= 1 - t; }
+  return k;
+}
 
-  // base
-  px(-14, -4, 28, 4, COL.base); px(-14, -4, 28, 1, COL.baseHi);
-  px(-15, -1, 30, 1, COL.baseDk);
-  px(-12, -7, 24, 3, COL.baseDk); px(-12, -7, 24, 1, COL.base);
-  px(-10, -3, 3, 1, "#ffe0a0");      // power light
-  if (st.knob > 0 && !st.tipped) px(-10, -3, 1, 1, "#7dff7d"); else px(-10, -3, 1, 1, "#552222");
-  // neck
-  const neckTop = -(7 + L.neckLen);
-  px(-2, neckTop, 5, L.neckLen + 1, COL.metal); px(-2, neckTop, 1, L.neckLen + 1, COL.metalHi); px(2, neckTop, 1, L.neckLen + 1, COL.metalDk);
-  // motor housing behind hub
-  const hy = -(L.hubUp);
-  px(-7, hy - 6, 12, 12, COL.outline);
-  px(-6, hy - 5, 10, 10, COL.motor); px(-6, hy - 5, 10, 2, COL.motorHi); px(-6, hy + 3, 10, 2, COL.motorDk);
-  px(4, hy - 4, 6, 8, COL.motorDk);   // rear motor can
-  // oscillation knob on top
-  px(-1, hy - 9, 3, 3, COL.metalDk);
+function drawFanBodyBack(f, hy) {
+  const lit = st.power && !f.tipped;
+  if (f.type === "box") {
+    // chunky square retro box fan: frame + rear grille behind the blades
+    px(-27, -52, 54, 52, COL.outline);
+    px(-25, -50, 50, 48, "#5f87b8"); px(-25, -50, 50, 2, "#8fb4dc"); px(-25, -6, 50, 4, "#3d5d86");
+    px(-22, -47, 44, 42, "#2b3a55");
+    for (let y = -45; y < -6; y += 4) px(-22, y, 44, 1, "#46597c");
+    for (let x = -20; x < 22; x += 5) px(x, -47, 1, 42, "#3a4a68");
+    px(-27, -2, 6, 2, "#3a3148"); px(21, -2, 6, 2, "#3a3148");   // feet
+    px(17, -5, 3, 1, lit ? "#7dff7d" : "#552222");
+    // motor can behind hub
+    px(-5, hy - 5, 10, 10, "#3d5d86");
+  } else if (f.type === "turbo") {
+    // compact heavy-duty industrial shop fan: red drum, yellow feet
+    px(-12, -3, 24, 3, "#f2c14e"); px(-12, -3, 24, 1, "#ffe08a"); px(-13, -1, 26, 1, "#a87a22");
+    px(-9, -6, 4, 3, "#3a3148"); px(5, -6, 4, 3, "#3a3148");
+    const neckTop = -(6 + f.neckLen);
+    px(-3, neckTop, 6, f.neckLen + 1, COL.metalDk); px(-3, neckTop, 2, f.neckLen + 1, COL.metal);
+    // drum
+    for (let y = -17; y <= 17; y++) for (let x = -18; x <= 18; x++) {
+      const d = Math.hypot(x * 1.0, y);
+      if (d <= 18) px(x, hy + y, 1, 1, d > 16 ? COL.outline : d > 13.5 ? (y < -6 ? "#f0705a" : "#c8453a") : "#5a2030");
+    }
+    px(6, -4, 3, 1, lit ? "#7dff7d" : "#552222");
+  } else if (f.type === "pedestal") {
+    // tall standing fan: round weighted foot, long thin pole
+    px(-13, -3, 26, 3, "#3a3148"); px(-12, -4, 24, 2, "#59607f"); px(-11, -5, 22, 1, "#8d96b8");
+    px(-10, -6, 20, 1, "#bcc4de");
+    const neckTop = -(6 + f.neckLen);
+    px(-2, neckTop, 4, f.neckLen + 3, COL.metal); px(-2, neckTop, 1, f.neckLen + 3, COL.metalHi); px(1, neckTop, 1, f.neckLen + 3, COL.metalDk);
+    px(-4, neckTop - 2, 8, 3, COL.metalDk);
+    px(-7, hy - 6, 12, 12, COL.outline);
+    px(-6, hy - 5, 10, 10, "#6a8f5a"); px(-6, hy - 5, 10, 2, "#8fbf7a"); px(-6, hy + 3, 10, 2, "#44663a");
+    px(4, hy - 4, 6, 8, "#44663a");
+    px(-1, hy - 9, 3, 3, COL.metalDk);
+  } else if (f.type === "ceiling") {
+    // ceiling fan: canopy on the shelf underside, down rod, motor
+    px(-6, -1, 12, 3, COL.outline); px(-5, 0, 10, 2, "#8d96b8"); px(-5, 0, 10, 1, "#bcc4de");
+    px(-1, 2, 3, f.rod, COL.metal); px(-1, 2, 1, f.rod, COL.metalHi);
+    px(-8, hy - 5, 16, 9, COL.outline);
+    px(-7, hy - 4, 14, 7, "#a0784a"); px(-7, hy - 4, 14, 2, "#c89868"); px(-7, hy + 1, 14, 2, "#6b4530");
+    px(-1, hy - 3, 2, 2, lit ? "#7dff7d" : "#552222");
+  } else {
+    // classic desk fan
+    px(-14, -4, 28, 4, COL.base); px(-14, -4, 28, 1, COL.baseHi);
+    px(-15, -1, 30, 1, COL.baseDk);
+    px(-12, -7, 24, 3, COL.baseDk); px(-12, -7, 24, 1, COL.base);
+    px(-10, -3, 3, 1, "#ffe0a0");      // power light
+    px(-10, -3, 1, 1, lit ? "#7dff7d" : "#552222");
+    const neckTop = -(7 + f.neckLen);
+    px(-2, neckTop, 5, f.neckLen + 1, COL.metal); px(-2, neckTop, 1, f.neckLen + 1, COL.metalHi); px(2, neckTop, 1, f.neckLen + 1, COL.metalDk);
+    px(-7, hy - 6, 12, 12, COL.outline);
+    px(-6, hy - 5, 10, 10, COL.motor); px(-6, hy - 5, 10, 2, COL.motorHi); px(-6, hy + 3, 10, 2, COL.motorDk);
+    px(4, hy - 4, 6, 8, COL.motorDk);   // rear motor can
+    px(-1, hy - 9, 3, 3, COL.metalDk);
+  }
+}
+
+function drawFan(f) {
+  const jx = f.shake > 0 ? Math.round(Math.sin(st.time * 70 + f.id) * f.shake) : 0;
+  const ceiling = f.type === "ceiling";
+  const sc = f.s * fanPopScale(f);
+  if (sc <= 0.01) return;
+  ctx.save();
+  if (ceiling) {
+    ctx.translate(f.x, f.y);
+    ctx.rotate(f.sway);
+  } else {
+    ctx.translate(f.x + jx, f.y - tiltLift(f) * f.s);
+    ctx.rotate(f.tilt);
+  }
+  ctx.scale(sc, sc);
+
+  const hy = -f.hubUp;
+  drawFanBodyBack(f, hy);
 
   // blades: rotate around hub
   ctx.save();
   ctx.translate(0, hy);
-  const fast = Math.abs(st.omega) > 11;
+  const fast = Math.abs(f.omega) > 11;
   for (let i = 0; i < NS; i++) {
-    if (slots[i] === null) continue;
-    const a = st.hub + i * TAU / NS;
-    const img = sprite(slots[i], 1);
-    const ax = slots[i] === "custom" ? Math.floor(GW / 2) : 7;
+    if (f.slots[i] === null) continue;
+    const a = f.hub + i * TAU / NS;
+    const img = sprite(f.slots[i], 1);
+    const ax = f.slots[i] === "custom" ? Math.floor(GW / 2) : 7;
     ctx.save();
     ctx.rotate(a);
     if (fast) ctx.globalAlpha = 0.75;
     ctx.drawImage(img, -ax, -img.height - 3);
-    if (fast) { ctx.globalAlpha = 0.25; ctx.rotate(-Math.sign(st.omega) * 0.35); ctx.drawImage(img, -ax, -img.height - 3); }
+    if (fast) { ctx.globalAlpha = 0.25; ctx.rotate(-Math.sign(f.omega) * 0.35); ctx.drawImage(img, -ax, -img.height - 3); }
     ctx.globalAlpha = 1;
     ctx.restore();
+  }
+  if (f.type === "box") {
+    // light front grille lines so blades and sockets stay visible
+    ctx.globalAlpha = 0.35;
+    for (let r = 9; r <= 24; r += 7) for (let k = 0; k < 40; k++) { const a = k / 40 * TAU; px(Math.cos(a) * r, Math.sin(a) * r, 1, 1, "#cfe0f4"); }
+    ctx.globalAlpha = 1;
   }
   // chunky attachment sockets around the rotor (drawn over blade roots so every slot is visible)
   const dragActive = pointer && (pointer.kind === "tray" && pointer.dragging || pointer.kind === "eraseDrag");
   for (let i = 0; i < NS; i++) {
-    const a = st.hub + i * TAU / NS - Math.PI / 2;
+    const a = f.hub + i * TAU / NS - Math.PI / 2;
     const sx = Math.round(Math.cos(a) * SOCK_R), sy = Math.round(Math.sin(a) * SOCK_R);
-    // little arm from hub to socket
     px(Math.cos(a) * 5 - 1, Math.sin(a) * 5 - 1, 2, 2, COL.hubDk);
-    const occ = slots[i] !== null;
+    const occ = f.slots[i] !== null;
     px(sx - 3, sy - 3, 6, 6, COL.outline);
     px(sx - 2, sy - 2, 4, 4, occ ? "#c8cce0" : "#6a7090");
     px(sx - 2, sy - 2, 4, 1, occ ? "#f4f4f4" : "#9aa0c4");
     px(sx - 1, sy - 1, 2, 2, occ ? "#59607f" : "#1f2138");
-    if (dragActive && pointer.snap === i) {
+    if (dragActive && pointer.snap && pointer.snap.fan === f && pointer.snap.slot === i) {
       const pulse = (Math.sin(st.time * 10) + 1) / 2;
       const c = pointer.kind === "eraseDrag" ? "#ff6060" : "#7dff7d";
-      // bright snap target ring
       px(sx - 5, sy - 5, 10, 1, c); px(sx - 5, sy + 4, 10, 1, c);
       px(sx - 5, sy - 5, 1, 10, c); px(sx + 4, sy - 5, 1, 10, c);
       if (pulse > 0.5) { px(sx - 6, sy - 1, 1, 2, "#ffffff"); px(sx + 5, sy - 1, 1, 2, "#ffffff"); px(sx - 1, sy - 6, 2, 1, "#ffffff"); px(sx - 1, sy + 5, 2, 1, "#ffffff"); }
     } else if (dragActive) {
       px(sx - 4, sy - 4, 8, 1, "#f2c14e"); px(sx - 4, sy + 3, 8, 1, "#f2c14e");
       px(sx - 4, sy - 4, 1, 8, "#f2c14e"); px(sx + 3, sy - 4, 1, 8, "#f2c14e");
-    } else if (!occ && Math.abs(st.omega) < 0.6 && !st.tipped) {
+    } else if (!occ && Math.abs(f.omega) < 0.6 && !f.tipped) {
       const pulse = (Math.sin(st.time * 4 + i) + 1) / 2;
       if (pulse > 0.55) px(sx, sy, 1, 1, "#ffffff");
     }
-    if (snapFx && snapFx.slot === i && st.time - snapFx.t < 0.35) {
+    if (snapFx && snapFx.fan === f && snapFx.slot === i && st.time - snapFx.t < 0.35) {
       const k = (st.time - snapFx.t) / 0.35;
       const rr = 5 + Math.round(k * 6);
       ctx.globalAlpha = 1 - k;
@@ -717,23 +1023,24 @@ function drawFan() {
     if (d <= 5.2) px(x, y, 1, 1, d > 4.2 ? COL.outline : (x + y < -3 ? COL.hubHi : (x + y > 3 ? COL.hubDk : COL.hub)));
   }
   px(-1, -1, 2, 2, COL.hubDk);
-  // occupied slot bolts on hub edge
   for (let i = 0; i < NS; i++) {
-    if (slots[i] === null) continue;
-    const a = st.hub + i * TAU / NS - Math.PI / 2;
+    if (f.slots[i] === null) continue;
+    const a = f.hub + i * TAU / NS - Math.PI / 2;
     px(Math.cos(a) * 4 - 0.5, Math.sin(a) * 4 - 0.5, 1, 1, "#6a4a10");
   }
   ctx.restore();
 
-  // sweat / shake lines when wobbling hard
-  if (st.shake > 0.5 && !st.tipped) {
+  if (f.shake > 0.5 && !f.tipped) {
     const s = Math.floor(st.time * 12) % 2;
     px(-24 - s, hy - 8, 1, 4, "#ffffff"); px(-27 + s, hy - 2, 1, 5, "#ffffff");
     px(22 + s, hy - 9, 1, 4, "#ffffff"); px(25 - s, hy - 3, 1, 5, "#ffffff");
     px(12, hy - 18, 2, 3, "#8fd0ff"); px(12, hy - 19, 1, 1, "#8fd0ff");
   }
   ctx.restore();
+}
 
+function drawFans(which) {
+  for (const f of fans) if ((f.type === "ceiling") === (which === "ceiling")) drawFan(f);
 }
 
 // ---------------------------------------------------------------- UI
@@ -786,21 +1093,102 @@ function drawThumb(id, cx, cy, maxW, maxH) {
   ctx.drawImage(t, Math.round(cx - w / 2), Math.round(cy - h / 2));
 }
 
+function drawTrashIcon(ix, iy, big) {
+  const k = big ? 1.5 : 1;
+  px(ix - 5 * k, iy - 5 * k, 10 * k, 2 * k, "#d8dcf0"); px(ix - 2 * k, iy - 7 * k, 4 * k, 2 * k, "#d8dcf0");
+  px(ix - 4 * k, iy - 3 * k, 8 * k, 10 * k, "#15131f"); px(ix - 3 * k, iy - 2 * k, 6 * k, 8 * k, "#8a90b0");
+  px(ix - 2 * k, iy - 1 * k, 1 * k, 6 * k, "#c8cce0"); px(ix, iy - 1 * k, 1 * k, 6 * k, "#c8cce0"); px(ix + 2 * k, iy - 1 * k, 1 * k, 6 * k, "#c8cce0");
+}
+
+// tiny pixel icon of each fan type for the selector bar
+function drawFanIcon(type, cx, cy, on) {
+  cx = Math.round(cx); cy = Math.round(cy);
+  const blade = on ? "#bfe6ff" : "#8fa8cc";
+  if (type === "ceiling") {
+    px(cx - 1, cy - 9, 2, 5, "#bcc4de");
+    px(cx - 4, cy - 4, 8, 3, "#c89868");
+    px(cx - 11, cy - 3, 7, 2, blade); px(cx + 4, cy - 3, 7, 2, blade);
+    px(cx - 1, cy - 1, 2, 6, blade);
+    px(cx - 1, cy - 4, 2, 2, "#f2c14e");
+  } else if (type === "box") {
+    px(cx - 9, cy - 9, 18, 16, COL.outline); px(cx - 8, cy - 8, 16, 14, "#5f87b8");
+    px(cx - 6, cy - 6, 12, 10, "#2b3a55");
+    px(cx - 5, cy - 2, 4, 2, blade); px(cx + 1, cy - 5, 2, 4, blade); px(cx + 1, cy, 4, 2, blade); px(cx - 2, cy + 1, 2, 3, blade);
+    px(cx - 1, cy - 2, 2, 2, "#f2c14e");
+    px(cx - 9, cy + 7, 3, 2, "#3a3148"); px(cx + 6, cy + 7, 3, 2, "#3a3148");
+  } else if (type === "pedestal") {
+    px(cx - 6, cy + 7, 12, 2, "#8d96b8"); px(cx - 1, cy - 1, 2, 8, "#bcc4de");
+    px(cx - 1, cy - 6, 2, 3, blade); px(cx - 5, cy - 4, 3, 2, blade); px(cx + 2, cy - 4, 3, 2, blade);
+    px(cx - 2, cy - 5, 4, 4, "#f2c14e");
+  } else if (type === "turbo") {
+    for (let y = -8; y <= 8; y++) for (let x = -8; x <= 8; x++) { const d = Math.hypot(x, y); if (d <= 8 && d > 6) px(cx + x, cy - 1 + y, 1, 1, "#ef5b5b"); }
+    px(cx - 1, cy - 7, 2, 4, blade); px(cx - 5, cy, 3, 2, blade); px(cx + 2, cy, 3, 2, blade);
+    px(cx - 1, cy - 2, 2, 2, "#f2c14e");
+    px(cx - 7, cy + 7, 14, 2, "#f2c14e");
+  } else {
+    px(cx - 6, cy + 7, 12, 2, "#e4634f"); px(cx - 1, cy + 2, 2, 5, "#bcc4de");
+    px(cx - 1, cy - 7, 2, 4, blade); px(cx - 6, cy - 2, 4, 2, blade); px(cx + 2, cy - 2, 4, 2, blade);
+    px(cx - 2, cy - 4, 4, 4, "#f2c14e");
+  }
+}
+
+function drawSwitch() {
+  const b = L.sw;
+  const t = st.switchAnim;                  // 0 = off, 1 = on
+  // chunky housing
+  px(b.x, b.y + 2, b.w, b.h - 2, COL.outline);
+  px(b.x, b.y, b.w, b.h - 2, "#4a4f78"); px(b.x, b.y, b.w, 1, "#6a70a0");
+  px(b.x + 2, b.y + 2, b.w - 4, b.h - 6, "#1b1d30");
+  // track halves: green top (ON), red bottom (OFF), lit on the active side
+  const ix = b.x + 3, iw = b.w - 6, iy = b.y + 3, ih = b.h - 8;
+  px(ix, iy, iw, Math.floor(ih / 2), st.power ? "#2f9a48" : "#23402c");
+  px(ix, iy + Math.floor(ih / 2), iw, ih - Math.floor(ih / 2), st.power ? "#4a2224" : "#b03a32");
+  // lever
+  const lh = Math.floor(ih / 2) + 1;
+  const ly = Math.round(iy + (1 - t) * (ih - lh));
+  px(ix + 1, ly + 2, iw - 2, lh, COL.outline);
+  px(ix + 1, ly, iw - 2, lh, st.power ? "#7be08c" : "#ff7a6a");
+  px(ix + 1, ly, iw - 2, 2, st.power ? "#c8ffd0" : "#ffc0b4");
+  px(ix + 1, ly + lh - 2, iw - 2, 2, st.power ? "#3f9a50" : "#a03028");
+  // grip ridges
+  const gy = ly + Math.floor(lh / 2) - 2;
+  for (let k = 0; k < 3; k++) px(ix + Math.round(iw * (k + 1) / 4) - 2, gy + k * 0, 5, 1, st.power ? "#2f7a40" : "#8a2820");
+  // big pixel labels: ON up top, OFF at bottom
+  drawLabel(st.power ? "ON" : "OFF", Math.round(b.x + b.w / 2), ly + Math.floor(lh / 2) - 2, "#15131f");
+}
+
+const LABEL_FONT = {
+  O: ["###", "#.#", "#.#", "#.#", "###"], N: ["#.#", "##.", "###", ".##", "#.#"], F: ["###", "#..", "##.", "#..", "#.."]
+};
+function drawLabel(text, cx, cy, c) {
+  const sc = 2, wTot = text.length * 4 * sc - sc;
+  let x = Math.round(cx - wTot / 2), y = Math.round(cy - 2.5 * sc);
+  for (const ch of text) {
+    const g = LABEL_FONT[ch];
+    for (let yy = 0; yy < 5; yy++) for (let xx = 0; xx < 3; xx++) if (g[yy][xx] === "#") px(x + xx * sc, y + yy * sc, sc, sc, c);
+    x += 4 * sc;
+  }
+}
+
 function drawControls() {
   px(0, L.ctlTop, W, H - L.ctlTop, COL.panel);
   px(0, L.ctlTop, W, 1, COL.panelHi);
+  // fan selector bar
+  for (const b of L.fanBar) {
+    const on = fans.some(f => f.type === b.type && !f.removeT);
+    button(b, on);
+    drawFanIcon(b.type, b.x + b.w / 2, b.y + b.h / 2, on);
+    if (on) {   // small green "in scene" dot
+      px(b.x + b.w - 5, b.y + 2, 3, 3, "#7be08c");
+    }
+  }
   for (const b of L.tray) {
     const sel = (b.id === selected);
     button(b, sel);
     const cx = b.x + b.w / 2, cy = b.y + b.h / 2 - 1;
     if (b.id === "erase") {
-      // trash / remove icon
-      const ix = Math.round(cx), iy = Math.round(cy);
-      px(ix - 5, iy - 5, 10, 2, "#d8dcf0"); px(ix - 2, iy - 7, 4, 2, "#d8dcf0");
-      px(ix - 4, iy - 3, 8, 10, "#15131f"); px(ix - 3, iy - 2, 6, 8, "#8a90b0");
-      px(ix - 2, iy - 1, 1, 6, "#c8cce0"); px(ix, iy - 1, 1, 6, "#c8cce0"); px(ix + 2, iy - 1, 1, 6, "#c8cce0");
+      drawTrashIcon(Math.round(cx), Math.round(cy), b.h >= 24);
     } else if (b.id === "doodle") {
-      // pencil icon
       ctx.save(); ctx.translate(Math.round(cx), Math.round(cy)); ctx.rotate(Math.PI / 4);
       px(-2, -9, 4, 13, "#15131f");
       px(-1, -8, 2, 11, "#f2c14e"); px(-1, -8, 1, 11, "#ffe08a");
@@ -812,41 +1200,14 @@ function drawControls() {
       drawThumb(b.id, cx, cy, b.w - 2, b.h - 4);
     }
   }
-  const count = slots.filter(s => s !== null).length;
+  const count = activeFan ? activeFan.slots.filter(s => s !== null).length : 0;
   for (const b of L.presets) {
     button(b, count === b.n);
     const sc = b.h >= 22 ? 2 : 1;
     digit(String(b.n), Math.round(b.x + b.w / 2 - 1.5 * sc), Math.round(b.y + b.h / 2 - 2.5 * sc - 0.5), count === b.n ? COL.uiSel : "#e8e8f4", sc);
   }
-  drawKnob();
+  drawSwitch();
 }
-
-function drawKnob() {
-  const k = L.knob, r = k.r;
-  // dial ticks 0..5
-  for (let i = 0; i <= 5; i++) {
-    const a = knobDetentAngle(i);
-    const tx = k.cx + Math.sin(a) * (r + 2), ty = k.cy - Math.cos(a) * (r + 2);
-    px(tx, ty, 1, 1, i <= st.knob && i > 0 ? "#f2c14e" : "#8a8fb8");
-  }
-  for (let y = -r; y <= r; y++) for (let x = -r; x <= r; x++) {
-    const d = Math.hypot(x, y);
-    if (d <= r) px(k.cx + x, k.cy + y, 1, 1, d > r - 1.2 ? COL.outline : d > r - 2.5 ? "#6a7090" : (x + y < -r * 0.6 ? "#c0c6e0" : "#9aa2c4"));
-  }
-  for (let y = -r + 3; y <= r - 3; y++) for (let x = -r + 3; x <= r - 3; x++) {
-    const d = Math.hypot(x, y);
-    if (d <= r - 3) px(k.cx + x, k.cy + y, 1, 1, d > r - 4.2 ? "#4a5070" : "#7c84a8");
-  }
-  const a = st.knobAngle;
-  for (let s = 1; s <= r - 2; s++) {
-    const ix = k.cx + Math.sin(a) * s, iy = k.cy - Math.cos(a) * s;
-    px(ix - 1, iy - 1, 2, 2, s > r - 5 ? (st.knob ? "#ff5a4a" : "#3a3f5a") : "#2a2d48");
-  }
-  // tiny detent number under pointer? show speed as colored dots instead: none
-  const sc = 1;
-  digit(String(st.knob), k.cx - 1, k.cy + r - 6, st.knob ? "#ffe08a" : "#c8cce0", sc);
-}
-function knobDetentAngle(i) { return (-135 + i * 54) * Math.PI / 180; }
 
 function drawSpeaker() {
   const b = L.spk;
@@ -858,8 +1219,9 @@ function drawSpeaker() {
   else { px(x + 5, y + 1, 1, 1, "#ff6060"); px(x + 7, y + 3, 1, 1, "#ff6060"); px(x + 6, y + 2, 1, 3, "#ff6060"); px(x + 5, y + 5, 1, 1, "#ff6060"); px(x + 7, y + 1, 1, 1, "#ff6060"); }
 }
 
+function anyTipped() { return fans.some(f => f.tipped && f.standAnim <= 0 && !f.removeT); }
 function drawStandButton() {
-  if (!st.tipped || st.standAnim > 0) return;
+  if (!anyTipped()) return;
   const b = L.stand;
   const pulse = (Math.sin(st.time * 6) + 1) / 2;
   px(b.x - 1, b.y - 1, b.w + 2, b.h + 2, COL.outline);
@@ -886,7 +1248,7 @@ function drawDragPreview() {
     // mounting end marker
     const c = pointer.snap >= 0 ? "#7dff7d" : "#f2c14e";
     px(t.x - 2, t.y - 1, 4, 1, c); px(t.x - 1, t.y - 2, 2, 3, c);
-  } else if (pointer.kind === "eraseDrag") {
+  } else if (pointer.kind === "eraseDrag" || pointer.kind === "fanDrag") {
     const ix = Math.round(pointer.x), iy = Math.round(pointer.y - (pointer.touch ? 14 : 0));
     px(ix - 5, iy - 5, 10, 2, "#d8dcf0"); px(ix - 2, iy - 7, 4, 2, "#d8dcf0");
     px(ix - 4, iy - 3, 8, 10, "#15131f"); px(ix - 3, iy - 2, 6, 8, "#8a90b0");
@@ -895,14 +1257,17 @@ function drawDragPreview() {
 
 function render() {
   drawBackground();
+  drawShelfGear();
   drawChime();
+  drawFans("ceiling");
   drawNote();
   drawBubbles();
   drawParticles("wind");
   drawWindIndicator();
-  drawFan();
+  drawFans("bench");
   drawBasin();
   drawParticles("dust");
+  drawRipples();
   drawSpeaker();
   drawStandButton();
   drawControls();
@@ -942,11 +1307,11 @@ const snd = {
   update() {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
-    const sp = Math.abs(st.omega) / 19;
+    const sp = st.maxSpin || 0;
     const g = this.on ? 1 : 0;
-    this.windGain.gain.setTargetAtTime(g * clamp(st.gust, 0, 1.5) * 0.16, t, 0.1);
+    this.windGain.gain.setTargetAtTime(g * clamp(st.gust, 0, 2.5) * 0.14, t, 0.1);
     this.windFilter.frequency.setTargetAtTime(400 + st.gust * 900, t, 0.1);
-    const motor = st.knob > 0 && !st.tipped ? 1 : 0.25;
+    const motor = st.anyMotor ? 1 : 0.25;
     this.humGain.gain.setTargetAtTime(g * clamp(sp, 0, 1.3) * 0.035 * motor, t, 0.1);
     this.humOsc.frequency.setTargetAtTime(45 + sp * 70, t, 0.1);
   },
@@ -969,6 +1334,29 @@ const snd = {
     const ng = c.createGain(); ng.gain.setValueAtTime(0.3, t); ng.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
     s.connect(f); f.connect(ng); ng.connect(c.destination); s.start(t); s.stop(t + 0.16);
   },
+  tone(type, f0, f1, dur, vol, delay) {
+    if (!this.on || !this.ctx) return;
+    const c = this.ctx, t = c.currentTime + (delay || 0);
+    const o = c.createOscillator(); o.type = type; o.frequency.setValueAtTime(f0, t);
+    if (f1) o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const gn = c.createGain(); gn.gain.setValueAtTime(vol, t); gn.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(gn); gn.connect(c.destination); o.start(t); o.stop(t + dur + 0.02);
+  },
+  sw(on) { if (on) { this.tone("square", 300, 900, 0.09, 0.09); this.tone("square", 1200, 0, 0.05, 0.05, 0.06); } else { this.tone("square", 700, 220, 0.1, 0.09); } },
+  bloop() { this.tone("sine", 300, 900, 0.18, 0.18); this.tone("sine", 700, 1400, 0.12, 0.1, 0.1); },
+  plink() { this.tone("sine", 900, 1500, 0.1, 0.1); },
+  chimes() { [784, 988, 1175, 1568].forEach((f, i) => { this.tone("triangle", f, 0, 0.5, 0.12, i * 0.09); this.tone("sine", f * 2, 0, 0.3, 0.04, i * 0.09); }); },
+  whir() { this.tone("sawtooth", 200, 900, 0.35, 0.05); },
+  whoosh() {
+    if (!this.on || !this.ctx) return;
+    const c = this.ctx, t = c.currentTime;
+    const s = c.createBufferSource(); s.buffer = this.noiseBuf;
+    const f = c.createBiquadFilter(); f.type = "bandpass"; f.frequency.setValueAtTime(1800, t); f.frequency.exponentialRampToValueAtTime(400, t + 0.3);
+    const gn = c.createGain(); gn.gain.setValueAtTime(0.18, t); gn.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+    s.connect(f); f.connect(gn); gn.connect(c.destination); s.start(t); s.stop(t + 0.32);
+  },
+  bubblePop() { this.tone("square", 1400, 300, 0.07, 0.08); },
+  pop() { this.tone("square", 400, 1100, 0.1, 0.07); },
   snap() {
     if (!this.on || !this.ctx) return;
     const c = this.ctx, t = c.currentTime;
@@ -987,99 +1375,137 @@ const snd = {
 
 // ---------------------------------------------------------------- actions
 function standUp() {
-  if (!st.tipped || st.standAnim > 0) return;
-  st.standAnim = 1;
-  st.omega = 0;                                  // blades stop so it stays up
-  st.knob = 0; st.knobAngle = knobDetentAngle(0); // motor switches off; turn the knob to spin again
-  dustPuff(L.pivotX, L.floor - 2, 6, 12);
-  snd.click();
+  let any = false;
+  for (const f of fans) {
+    if (!f.tipped || f.standAnim > 0) continue;
+    f.standAnim = 1;
+    f.omega = 0;                                  // blades stop so it stays up
+    dustPuff(f.x, L.floor - 2, 6, 12);
+    any = true;
+  }
+  if (any) snd.click();
 }
 function pop(x, y) { spawn({ k: "dust", x, y, vx: rnd(-8, 8), vy: rnd(-14, -6), life: 0.35, max: 0.35, c: "#ffffff" }); }
 
-// world position of attachment socket i (accounts for fan tilt, lift and shake)
 // where the dragged blade's mounting end is: lifted above the finger on touch so the finger doesn't hide it
 function dragTarget(ptr) {
   return { x: ptr.x, y: ptr.y - (ptr.touch ? 16 : 0) };
 }
 
-function socketPos(i) {
-  const hp = hubPos();
-  const a = st.hub + i * TAU / NS - Math.PI / 2;
-  const lx = Math.cos(a) * SOCK_R, ly = Math.sin(a) * SOCK_R;
-  const jx = st.shake > 0 ? Math.round(Math.sin(st.time * 70) * st.shake) : 0;
-  return { x: hp.x + jx + lx * Math.cos(st.tilt) - ly * Math.sin(st.tilt), y: hp.y + lx * Math.sin(st.tilt) + ly * Math.cos(st.tilt) };
+function socketPos(i, f) {
+  f = f || activeFan || fans[0];
+  if (!f) return { x: -99, y: -99 };
+  const hp = hubPos(f);
+  const a = f.hub + i * TAU / NS - Math.PI / 2;
+  const lx = Math.cos(a) * SOCK_R * f.s, ly = Math.sin(a) * SOCK_R * f.s;
+  const ang = fanAngle(f);
+  const jx = f.shake > 0 ? Math.round(Math.sin(st.time * 70 + f.id) * f.shake) : 0;
+  return { x: hp.x + jx + lx * Math.cos(ang) - ly * Math.sin(ang), y: hp.y + lx * Math.sin(ang) + ly * Math.cos(ang) };
 }
-// nearest socket to a point, or -1 if farther than maxD
+// nearest socket on any fan to a point: { fan, slot } or null
 function nearestSocket(x, y, maxD) {
-  let best = -1, bd = maxD;
-  for (let i = 0; i < NS; i++) {
-    const sp = socketPos(i);
-    const d = Math.hypot(sp.x - x, sp.y - y);
-    if (d < bd) { bd = d; best = i; }
+  let best = null, bd = 1e9;
+  for (const f of fans) {
+    if (f.removeT) continue;
+    const md = Math.max(8, maxD * f.s);
+    for (let i = 0; i < NS; i++) {
+      const sp = socketPos(i, f);
+      const d = Math.hypot(sp.x - x, sp.y - y);
+      if (d < md && d < bd) { bd = d; best = { fan: f, slot: i }; }
+    }
   }
-  // also allow dropping anywhere on the blade that belongs to a slot: fall back to angular sector if close to rotor
-  if (best < 0) {
-    const hp = hubPos();
+  if (best) return best;
+  // fall back to the angular sector of a nearby rotor
+  for (const f of fans) {
+    if (f.removeT) continue;
+    const hp = hubPos(f);
     const dx = x - hp.x, dy = y - hp.y;
-    const r = Math.hypot(dx, dy);
-    if (r <= 30 && r > 4) {
-      const a = -st.tilt;
+    const r = Math.hypot(dx, dy) / f.s;
+    if (r <= 32 && r > 4) {
+      const a = -fanAngle(f);
       const lx = dx * Math.cos(a) - dy * Math.sin(a), ly = dx * Math.sin(a) + dy * Math.cos(a);
-      let ba = 1e9;
+      let ba = 1e9, bi = -1;
       for (let i = 0; i < NS; i++) {
-        const sa = st.hub + i * TAU / NS - Math.PI / 2;
+        const sa = f.hub + i * TAU / NS - Math.PI / 2;
         let d = Math.atan2(ly, lx) - sa;
         while (d > Math.PI) d -= TAU;
         while (d < -Math.PI) d += TAU;
-        if (Math.abs(d) < ba) { ba = Math.abs(d); best = i; }
+        if (Math.abs(d) < ba) { ba = Math.abs(d); bi = i; }
       }
-      if (ba > Math.PI / NS) best = -1;
+      if (ba <= Math.PI / NS) return { fan: f, slot: bi };
     }
   }
-  return best;
+  return null;
 }
-function snapBlade(slot, id) {
-  slots[slot] = id;
-  snapFx = { slot, t: st.time };
-  const sp = socketPos(slot);
+function snapBlade(f, slot, id) {
+  f.slots[slot] = id;
+  snapFx = { fan: f, slot, t: st.time };
+  activeFan = f;
+  const sp = socketPos(slot, f);
   for (let k = 0; k < 8; k++) spawn({ k: "dust", x: sp.x, y: sp.y, vx: rnd(-22, 22), vy: rnd(-22, 14), life: rnd(0.25, 0.45), max: 0.45, c: k % 2 ? "#ffffff" : "#ffe08a" });
   snd.snap();
-  recompute();
+  recompute(f);
 }
-function removeBlade(slot) {
-  if (slots[slot] === null) return;
-  slots[slot] = null;
-  const sp = socketPos(slot);
+function removeBlade(f, slot) {
+  if (f.slots[slot] === null) return;
+  f.slots[slot] = null;
+  const sp = socketPos(slot, f);
   pop(sp.x, sp.y);
   snd.click();
-  recompute();
+  recompute(f);
 }
 
 function applyPreset(n) {
+  const f = activeFan;
+  if (!f) return;
   const type = (selected === "erase" || selected === "doodle") ? "classic" : selected;
-  for (let i = 0; i < NS; i++) slots[i] = null;
+  for (let i = 0; i < NS; i++) f.slots[i] = null;
   const map = { 1: [0], 2: [0, 3], 3: [0, 2, 4], 4: [0, 1, 3, 4], 6: [0, 1, 2, 3, 4, 5] };
-  for (const i of map[n]) slots[i] = type;
+  for (const i of map[n]) f.slots[i] = type;
   snd.click();
-  recompute();
+  recompute(f);
 }
 
-function setKnob(v) {
-  v = clamp(Math.round(v), 0, 5);
-  if (v !== st.knob) { st.knob = v; snd.click(); }
-  st.knobAngle = knobDetentAngle(st.knob);
+function setPower(on) {
+  on = !!on;
+  if (on !== st.power) { st.power = on; snd.sw(on); }
 }
-st.knobAngle = knobDetentAngle(0);
+function togglePower() { setPower(!st.power); }
 
-
+// add or remove a fan type (selector icons toggle)
+function toggleFanType(type) {
+  const existing = fans.find(f => f.type === type && !f.removeT);
+  if (existing) { removeFan(existing); return; }
+  const live = fans.filter(f => !f.removeT);
+  if (live.length >= MAX_FANS) {
+    // full: swap out the oldest fan
+    removeFan(live[0]);
+  }
+  const f = makeFan(type);
+  fans.push(f);
+  activeFan = f;
+  layoutFans();
+  recompute(f);
+  snd.pop();
+}
+function removeFan(f) {
+  if (f.removeT) return;
+  f.removeT = st.time;
+  const hp = hubPos(f);
+  dustPuff(hp.x, Math.min(hp.y + 10, L.floor - 2), 8, 16);
+  snd.whoosh();
+  if (activeFan === f) activeFan = null;
+  layoutFans();
+}
 
 // ---------------------------------------------------------------- wind-reactive props
 const props = {
-  boatX: 0, boatV: 0, boatBob: 0, sail: 0,
+  boatX: 0, boatV: 0, boatBob: 0, sail: 0, boatPoke: 0,
   chime: [0, 0, 0], chimeV: [0, 0, 0],
-  note: { x: 0, y: 0, vx: 0, vy: 0, rot: 0, vr: 0, init: false },
+  note: { x: 0, y: 0, vx: 0, vy: 0, rot: 0, vr: 0, init: false, fly: 0 },
   bubbles: [], bubbleTimer: 0,
-  wavePhase: 0
+  wavePhase: 0, ripples: [], ribbonWhip: 0, ribbonDir: 1,
+  gearAngle: 0, gearOmega: 0
 };
 function windDir() {
   // wind blows to the right, tilted along with the fan body
@@ -1090,14 +1516,16 @@ function updateProps(dt) {
   props.wavePhase += dt * (2 + g * 9);
   // sailboat: pushed downwind by gust, drifts back when wind drops
   const B = L.basin;
-  const target = clamp(g, 0, 1.3) / 1.3;
+  const target = clamp(g, 0, 2.4) / 2.4;
   const acc = (target * (B.w - 18) - props.boatX) * 2.2 - props.boatV * 2.0 + Math.sin(st.time * 1.7) * g * 3;
+  if (props.boatPoke > 0) props.boatPoke = Math.max(0, props.boatPoke - dt);
   props.boatV += acc * dt;
   props.boatX = clamp(props.boatX + props.boatV * dt, 0, B.w - 16);
-  props.sail = lerp(props.sail, clamp(g, 0, 1.2), 1 - Math.pow(0.05, dt));
+  props.sail = lerp(props.sail, clamp(g + props.boatPoke * 0.8, 0, 1.4), 1 - Math.pow(0.05, dt));
+  for (let i = props.ripples.length - 1; i >= 0; i--) { const rp = props.ripples[i]; rp.t += dt; rp.x += rp.vx * dt; if (rp.t > 0.9) props.ripples.splice(i, 1); }
   // wind chime on the left: swings right with wind and sways
   for (let i = 0; i < 3; i++) {
-    const drive = g * (1.6 + i * 0.2) + (g > 0.05 ? Math.sin(st.time * (5 + i * 1.3)) * g * 0.5 : 0);
+    const drive = clamp(g, 0, 2.5) * (1.6 + i * 0.2) * 0.8 + (g > 0.05 ? Math.sin(st.time * (5 + i * 1.3)) * Math.min(g, 2) * 0.5 : 0);
     const a = -18 * Math.sin(props.chime[i]) + (drive - props.chime[i]) * 6 - props.chimeV[i] * 1.6;
     props.chimeV[i] += a * dt;
     props.chime[i] += props.chimeV[i] * dt;
@@ -1109,11 +1537,24 @@ function updateProps(dt) {
   n.vx += ((home.x - n.x) * 0.8 + g * 26) * dt - n.vx * 1.2 * dt;
   n.vy += ((home.y - n.y) * 1.2 - g * 10 + Math.sin(st.time * 3.1) * (2 + g * 30)) * dt - n.vy * 1.5 * dt;
   n.x += n.vx * dt; n.y += n.vy * dt;
-  n.x = clamp(n.x, 6, W - 40);
-  n.y = clamp(n.y, L.shelfY + 16, hubPos0Y() - 40);
-  n.vr = (Math.sin(st.time * 4) * g * 4 - n.rot * 3) ;
-  n.rot += n.vr * dt * 2;
-  n.rot = clamp(n.rot, -0.8, 0.8);
+  if (n.fly > 0) {
+    // poked: swoop and loop across the room
+    n.fly += dt;
+    const T = 2.2, t = n.fly / T;
+    if (t >= 1) { n.fly = 0; }
+    else {
+      const loop = Math.sin(t * TAU * 1.0);
+      n.vx = 70 * (1 - t * 0.3); n.vy = -loop * 60;
+      n.rot = clamp(-loop * 0.7, -0.9, 0.9);
+    }
+  } else {
+    n.vr = (Math.sin(st.time * 4) * g * 4 - n.rot * 3);
+    n.rot += n.vr * dt * 2;
+    n.rot = clamp(n.rot, -0.8, 0.8);
+  }
+  n.x = clamp(n.x, 6, W - 14);
+  n.y = clamp(n.y, L.shelfY + 16, L.floor - 60);
+  if (n.fly > 0 && n.x >= W - 15) n.x = 6;          // wrap around while swooping
   // bubbles
   props.bubbleTimer -= dt;
   if (props.bubbleTimer <= 0) {
@@ -1218,7 +1659,7 @@ function drawBasin() {
 
   // boat
   const bx = Math.round(x0 + 3 + props.boatX);
-  const bob = Math.round(Math.sin(st.time * (2.5 + g * 5)) * (0.5 + g * 1.2));
+  const bob = Math.round(Math.sin(st.time * (2.5 + g * 5)) * (0.5 + g * 1.2) + Math.sin(props.boatPoke * 25) * props.boatPoke * 2);
   const by = wy + 1 + bob;
   const tiltB = clamp(props.boatV * 0.02 + g * 0.08, -0.1, 0.25);
   ctx.save();
@@ -1533,51 +1974,117 @@ function toLogical(e) {
   return { x: (e.clientX - rect.left) / rect.width * W, y: (e.clientY - rect.top) / rect.height * H };
 }
 function inBox(p, b) { return p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h; }
-function fanLocal(p) {
-  const hp = hubPos();
+function fanLocal(p, f) {
+  const hp = hubPos(f);
   const dx = p.x - hp.x, dy = p.y - hp.y;
-  const a = -st.tilt;
-  return { x: dx * Math.cos(a) - dy * Math.sin(a), y: dx * Math.sin(a) + dy * Math.cos(a), hp };
+  const a = -fanAngle(f);
+  return { x: (dx * Math.cos(a) - dy * Math.sin(a)) / f.s, y: (dx * Math.sin(a) + dy * Math.cos(a)) / f.s, hp };
 }
+// fan whose rotor is under p (closest hub), or null
+function fanRotorAt(p) {
+  let best = null, bd = 1e9;
+  for (const f of fans) {
+    if (f.removeT) continue;
+    const fl = fanLocal(p, f);
+    const r = Math.hypot(fl.x, fl.y);
+    // the stand/base/neck below the rotor belongs to the body (so the eraser can remove a fan there)
+    if (f.type !== "ceiling" && fl.y > 17 && Math.abs(fl.x) < 16) continue;
+    if (r <= 32 && r < bd) { bd = r; best = f; }
+  }
+  return best;
+}
+// fan whose body/base/stand is under p, or null
+function fanBodyAt(p) {
+  let best = null, bd = 1e9;
+  for (const f of fans) {
+    if (f.removeT) continue;
+    if (f.type === "ceiling") {
+      const hp = hubPos(f);
+      if (Math.abs(p.x - f.x) < 10 && p.y > f.y - 2 && p.y < hp.y - 6) return f;
+      continue;
+    }
+    const top = hubPos(f).y + 15 * f.s;
+    const halfW = (f.type === "box" ? 28 : 17) * f.s + 3;
+    if (Math.abs(p.x - f.x) <= halfW && p.y >= top && p.y <= f.y + 3) {
+      const d = Math.abs(p.x - f.x);
+      if (d < bd) { bd = d; best = f; }
+    }
+    if (f.tipped) {
+      const hp = hubPos(f);
+      const d = Math.hypot(p.x - (hp.x + f.x) / 2, p.y - (hp.y + f.y) / 2);
+      if (d < (f.hubUp * f.s) / 2 + 14 && d < bd) { bd = d; best = f; }
+    }
+  }
+  return best;
+}
+function liveFanCount() { return fans.filter(f => !f.removeT).length; }
 
 cv.addEventListener("pointerdown", (e) => {
   e.preventDefault();
   if (pointer) return;
   try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+  snd.init(); if (snd.ctx && snd.ctx.state === "suspended") snd.ctx.resume();
   const p = toLogical(e);
   const now = performance.now();
+  const touch = e.pointerType !== "mouse";
   if (doodle.open) { doodlePointerDown(p); pointer = { id: e.pointerId, kind: "doodle" }; return; }
   if (inBox(p, { x: L.spk.x - 3, y: L.spk.y - 3, w: L.spk.w + 6, h: L.spk.h + 6 })) { snd.toggle(); pointer = { id: e.pointerId, kind: "none" }; return; }
-  if (st.tipped && st.standAnim <= 0 && inBox(p, { x: L.stand.x - 3, y: L.stand.y - 3, w: L.stand.w + 6, h: L.stand.h + 6 })) { standUp(); pointer = { id: e.pointerId, kind: "none" }; return; }
+  if (anyTipped() && inBox(p, { x: L.stand.x - 3, y: L.stand.y - 3, w: L.stand.w + 6, h: L.stand.h + 6 })) { standUp(); pointer = { id: e.pointerId, kind: "none" }; return; }
+  for (const b of L.fanBar) if (inBox(p, b)) { toggleFanType(b.type); pointer = { id: e.pointerId, kind: "none" }; return; }
   for (const b of L.tray) if (inBox(p, b)) {
     if (b.id === "doodle") { pointer = { id: e.pointerId, kind: "doodleBtn" }; return; }
     if (b.id === "erase") {
       selected = "erase"; snd.click();
-      pointer = { id: e.pointerId, kind: "eraseDrag", x0: p.x, y0: p.y, x: p.x, y: p.y, dragging: false, snap: -1, touch: e.pointerType !== "mouse" };
+      pointer = { id: e.pointerId, kind: "eraseDrag", x0: p.x, y0: p.y, x: p.x, y: p.y, dragging: false, snap: null, touch };
       return;
     }
     selected = b.id; snd.click();
-    pointer = { id: e.pointerId, kind: "tray", blade: b.id, x0: p.x, y0: p.y, x: p.x, y: p.y, dragging: false, snap: -1, touch: e.pointerType !== "mouse" };
+    pointer = { id: e.pointerId, kind: "tray", blade: b.id, x0: p.x, y0: p.y, x: p.x, y: p.y, dragging: false, snap: null, touch };
     return;
   }
   for (const b of L.presets) if (inBox(p, b)) { applyPreset(b.n); pointer = { id: e.pointerId, kind: "none" }; return; }
-  const k = L.knob;
-  if (Math.hypot(p.x - k.cx, p.y - k.cy) <= k.r + 4) {
-    pointer = { id: e.pointerId, kind: "knob", x0: p.x, y0: p.y, moved: false, lastA: (Math.hypot(p.x - k.cx, p.y - k.cy) > k.r * 0.45) ? Math.atan2(p.x - k.cx, -(p.y - k.cy)) : null, acc: 0, startKnob: st.knob };
+  if (inBox(p, { x: L.sw.x - 3, y: L.sw.y - 3, w: L.sw.w + 6, h: L.sw.h + 6 })) {
+    pointer = { id: e.pointerId, kind: "switch", x0: p.x, y0: p.y, moved: false };
     return;
   }
-  // fan area
-  const fl = fanLocal(p);
-  const r = Math.hypot(fl.x, fl.y);
-  if (st.tipped && st.standAnim <= 0) {
-    // tap fallen fan to stand up if near fan body
-    const bx = p.x - L.pivotX, by = p.y - L.pivotY;
-    if (Math.hypot(bx, by) < L.hubUp + 30 && p.y < L.ctlTop) { standUp(); pointer = { id: e.pointerId, kind: "none" }; return; }
+  if (p.y >= L.ctlTop) { pointer = { id: e.pointerId, kind: "none" }; return; }
+
+  // tipped fan: tap it to stand it back up (unless the eraser is selected, which removes)
+  for (const f of fans) if (selected !== "erase") {
+    if (f.tipped && f.standAnim <= 0 && !f.removeT) {
+      const hp = hubPos(f);
+      if (Math.hypot(p.x - hp.x, p.y - hp.y) < 32 * f.s + 4 || fanBodyAt(p) === f) { standUp(); pointer = { id: e.pointerId, kind: "none" }; return; }
+    }
   }
-  if (r <= 31 && p.y < L.ctlTop) {
-    pointer = { id: e.pointerId, kind: "fan", mode: "pending", erasing: selected === "erase", x0: p.x, y0: p.y, t0: now, lastA: Math.atan2(fl.y, fl.x), samples: [], lastMove: now, startOmega: st.omega };
+  // fan rotors: flick / brake / eraser tap
+  const rf = fanRotorAt(p);
+  if (rf) {
+    activeFan = rf;
+    if (selected === "erase") {
+      // eraser: tap a blade removes it; tap the hub/body removes nothing here
+      pointer = { id: e.pointerId, kind: "fan", fan: rf, mode: "pending", erasing: true, x0: p.x, y0: p.y, t0: now, samples: [] };
+      return;
+    }
+    const fl = fanLocal(p, rf);
+    pointer = { id: e.pointerId, kind: "fan", fan: rf, mode: "pending", x0: p.x, y0: p.y, t0: now, lastA: Math.atan2(fl.y, fl.x), samples: [], lastMove: now };
     const pref = pointer;
     pref.holdTimer = setTimeout(() => { if (pointer === pref && pref.mode === "pending") pref.mode = "hold"; }, 220);
+    return;
+  }
+  const bf = fanBodyAt(p);
+  if (bf) {
+    activeFan = bf;
+    if (selected === "erase") { removeFan(bf); pointer = { id: e.pointerId, kind: "none" }; return; }
+    if (bf.tipped) { standUp(); pointer = { id: e.pointerId, kind: "none" }; return; }
+    // press on a fan body: drag it off the bench edge / down to remove it
+    pointer = { id: e.pointerId, kind: "fanDrag", fan: bf, x0: p.x, y0: p.y, x: p.x, y: p.y, dragging: false, touch };
+    return;
+  }
+  // pokeable background toys
+  const toy = toyAt(p);
+  if (toy) {
+    pointer = { id: e.pointerId, kind: "toy", toy, x0: p.x, y0: p.y, t0: now, last: p, samples: [], moved: false, poked: false };
+    if (toy.kind !== "pin" && toy.kind !== "gear" && toy.kind !== "ribbon") { pokeToy(toy, p); pointer.poked = true; }
     return;
   }
   pointer = { id: e.pointerId, kind: "none" };
@@ -1597,17 +2104,52 @@ cv.addEventListener("pointermove", (e) => {
     }
     return;
   }
+  if (pointer.kind === "fanDrag") {
+    pointer.x = p.x; pointer.y = p.y;
+    if (!pointer.dragging && Math.hypot(p.x - pointer.x0, p.y - pointer.y0) > 6) pointer.dragging = true;
+    return;
+  }
+  if (pointer.kind === "switch") {
+    if (Math.abs(p.y - pointer.y0) > 5 || Math.abs(p.x - pointer.x0) > 8) pointer.moved = true;
+    if (pointer.moved) {
+      if (p.y < pointer.y0 - 5) setPower(true);
+      else if (p.y > pointer.y0 + 5) setPower(false);
+    }
+    return;
+  }
+  if (pointer.kind === "toy") {
+    const dist = Math.hypot(p.x - pointer.x0, p.y - pointer.y0);
+    if (dist > 3) pointer.moved = true;
+    pointer.samples.push({ t: now, x: p.x, y: p.y });
+    while (pointer.samples.length && now - pointer.samples[0].t > 120) pointer.samples.shift();
+    const k = pointer.toy.kind;
+    if (pointer.moved && !pointer.poked) {
+      if (k === "ribbon") { pokeRibbon(p.x >= pointer.x0 ? 1 : -1); pointer.poked = true; }
+      else if (k === "pin" || k === "gear") {
+        const sp = Math.hypot(p.x - pointer.last.x, p.y - pointer.last.y);
+        if (k === "pin") pokePin(Math.min(20, sp * 3)); else pokeGear(Math.min(16, sp * 3));
+        pointer.poked = true;
+      }
+    } else if (pointer.moved && k === "pin" && pointer.samples.length > 1) {
+      // continued swiping keeps it whirling
+      const sp = Math.hypot(p.x - pointer.last.x, p.y - pointer.last.y);
+      st.pinOmega = Math.max(st.pinOmega, Math.min(45, sp * 6));
+    }
+    // swiping across bubbles pops them too
+    if (k === "bubble" || pointer.moved) {
+      for (const b of props.bubbles.slice()) if (b.life > 1 && Math.hypot(p.x - b.x, p.y - b.y) < 7) pokeBubble(b);
+    }
+    pointer.last = p;
+    return;
+  }
   if (pointer.kind === "fan") {
-    const fl = fanLocal(p);
+    const f = pointer.fan;
+    const fl = fanLocal(p, f);
     const a = Math.atan2(fl.y, fl.x);
     const dist = Math.hypot(p.x - pointer.x0, p.y - pointer.y0);
-    if (pointer.mode === "pending" && dist > 3.5) {
-      pointer.mode = "drag";
-      pointer.lastA = a;
-    }
-    if (pointer.mode === "pending" && now - pointer.t0 > 220) {
-      pointer.mode = "hold";      // holding finger on blades brakes them
-    }
+    if (pointer.erasing) return;
+    if (pointer.mode === "pending" && dist > 3.5) { pointer.mode = "drag"; pointer.lastA = a; }
+    if (pointer.mode === "pending" && now - pointer.t0 > 220) pointer.mode = "hold";
     if (pointer.mode === "hold" && dist > 3.5) { pointer.mode = "drag"; pointer.lastA = a; }
     if (pointer.mode === "drag") {
       let d = a - pointer.lastA;
@@ -1615,35 +2157,11 @@ cv.addEventListener("pointermove", (e) => {
       while (d < -Math.PI) d += TAU;
       pointer.lastA = a;
       if (Math.hypot(fl.x, fl.y) > 3) {
-        st.hub += d;
+        f.hub += d;
         pointer.samples.push({ t: now, d });
         while (pointer.samples.length && now - pointer.samples[0].t > 120) pointer.samples.shift();
         pointer.lastMove = now;
       }
-    }
-  } else if (pointer.kind === "knob") {
-    const k = L.knob;
-    const STEP = 54 * Math.PI / 180;
-    const dist = Math.hypot(p.x - pointer.x0, p.y - pointer.y0);
-    if (dist > 3) pointer.moved = true;
-    if (pointer.moved) {
-      const rr = Math.hypot(p.x - k.cx, p.y - k.cy);
-      // circular turning only counts while the finger is out on the dial (near the center, angles jump around)
-      if (rr > k.r * 0.45) {
-        const a = Math.atan2(p.x - k.cx, -(p.y - k.cy));
-        if (pointer.lastA !== null) {
-          let d = a - pointer.lastA;
-          while (d > Math.PI) d -= TAU;
-          while (d < -Math.PI) d += TAU;
-          pointer.acc += d;
-        }
-        pointer.lastA = a;
-      } else pointer.lastA = null;
-      const vert = (pointer.y0 - p.y) / 9;          // drag up = faster, ~9 logical px per detent
-      const steps = pointer.acc / STEP + vert;
-      const target = clamp(Math.round(pointer.startKnob + steps), 0, 5);
-      if (target !== st.knob) { st.knob = target; snd.click(); }
-      st.knobAngle = clamp(knobDetentAngle(pointer.startKnob) + steps * STEP, knobDetentAngle(0) - 0.1, knobDetentAngle(5) + 0.1);
     }
   }
 });
@@ -1661,39 +2179,49 @@ function endPointer(e) {
       pointer.x = p.x; pointer.y = p.y;
       const t = dragTarget(pointer);
       const sl = nearestSocket(t.x, t.y, 15);
-      if (sl >= 0 && !st.tipped) snapBlade(sl, pointer.blade);
-      else if (sl >= 0 && st.tipped) { standUp(); snapBlade(sl, pointer.blade); }
+      if (sl) {
+        if (sl.fan.tipped) standUp();
+        snapBlade(sl.fan, sl.slot, pointer.blade);
+      }
     }
   } else if (pointer.kind === "eraseDrag") {
     if (pointer.dragging) {
       pointer.x = p.x; pointer.y = p.y;
       const t = dragTarget(pointer);
       const sl = nearestSocket(t.x, t.y, 15);
-      if (sl >= 0) removeBlade(sl);
+      if (sl) removeBlade(sl.fan, sl.slot);
+      else { const bf = fanBodyAt(t) || fanBodyAt(p); if (bf) removeFan(bf); }
     }
+  } else if (pointer.kind === "fanDrag") {
+    const f = pointer.fan;
+    if (pointer.dragging) {
+      const moved = Math.hypot(p.x - pointer.x0, p.y - pointer.y0);
+      if (moved > 22 || p.y > L.ctlTop - 4 || p.x < 4 || p.x > W - 4) removeFan(f);
+    }
+  } else if (pointer.kind === "switch") {
+    if (!pointer.moved) togglePower();
+  } else if (pointer.kind === "toy") {
+    if (!pointer.poked) pokeToy(pointer.toy, p);
   } else if (pointer.kind === "fan") {
-    if (pointer.mode === "drag") {
+    const f = pointer.fan;
+    if (pointer.erasing) {
+      if (Math.hypot(p.x - pointer.x0, p.y - pointer.y0) < 5) { const sl = nearestSocket(pointer.x0, pointer.y0, 14); if (sl) removeBlade(sl.fan, sl.slot); }
+    } else if (pointer.mode === "drag") {
       let sum = 0, t0 = null, t1 = null;
       for (const s of pointer.samples) { if (now - s.t < 140) { sum += s.d; if (t0 === null) t0 = s.t; t1 = s.t; } }
-      if (now - pointer.lastMove > 90 || t0 === null) st.omega = 0;     // stopped before release: no fling
+      if (now - pointer.lastMove > 90 || t0 === null) f.omega = 0;     // stopped before release: no fling
       else {
         const span = Math.max(0.03, (t1 - t0) / 1000 + 0.016);
-        st.omega = clamp(sum / span, -36, 36);
+        f.omega = clamp(sum / span, -40, 40);
       }
     } else if (pointer.mode === "pending" && now - pointer.t0 > 220) {
       pointer.mode = "hold";
-    } else if (pointer.mode === "pending") {
-      // tap on the rotor: only the eraser removes a blade; otherwise taps never change blades
-      if (selected === "erase") { const sl = nearestSocket(pointer.x0, pointer.y0, 14); if (sl >= 0) removeBlade(sl); }
     }
-  } else if (pointer.kind === "knob") {
-    if (!pointer.moved) setKnob(st.knob >= 5 ? 0 : st.knob + 1);
-    else st.knobAngle = knobDetentAngle(st.knob);
   }
   pointer = null;
 }
 cv.addEventListener("pointerup", endPointer);
-cv.addEventListener("pointercancel", (e) => { if (pointer && pointer.id === e.pointerId) { if (pointer.kind === "knob") st.knobAngle = knobDetentAngle(st.knob); pointer = null; } });
+cv.addEventListener("pointercancel", (e) => { if (pointer && pointer.id === e.pointerId) pointer = null; });
 cv.addEventListener("contextmenu", (e) => e.preventDefault());
 document.addEventListener("gesturestart", (e) => e.preventDefault());
 
@@ -1707,11 +2235,12 @@ function frame(now) {
   render();
   requestAnimationFrame(frame);
 }
+fans.push(makeFan("desk"));
 resize();
-recompute();
+recomputeAll();
 requestAnimationFrame(frame);
 
-window.__fan = { st, slots, get selected() { return selected; }, L, setKnob, applyPreset, standUp, BLADES, socketPos, nearestSocket, get custom() { return custom; }, get doodle() { return doodle; }, props, autoColor, pointerSnap() { return pointer ? pointer.snap : null; } };
+window.__fan = { st, fans, get activeFan() { return activeFan; }, get slots() { return activeFan ? activeFan.slots : []; }, get selected() { return selected; }, L, setPower, togglePower, toggleFanType, removeFan, applyPreset, standUp, BLADES, socketPos, nearestSocket, get custom() { return custom; }, get doodle() { return doodle; }, props, autoColor, toyAt, hubPos, pinPos, gearPos, boatPos, pointerSnap() { return pointer ? pointer.snap : null; } };
 
 // ---------------------------------------------------------------- pin guide
 const isAndroid = /Android/i.test(navigator.userAgent);
